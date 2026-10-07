@@ -4,3 +4,8 @@ playwright>=1.49
 pypdf>=5.0
 httpx>=0.27
 python-docx>=1.1
+# RAG 데이터셋/색인
+pymupdf>=1.24
+kiwipiepy>=0.18
+rank-bm25>=0.2
+qdrant-client>=1.10

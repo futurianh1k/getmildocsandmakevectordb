@@ -10,9 +10,38 @@
 <div class="wrap">
   <header>
     <h1>국방부 정책자료집 수집·RAG 구축기</h1>
-    <p>Playwright로 목록 → 상세 → 첨부 다운로드 → 메타데이터/원문 추출 → RAG 청크 생성을 자동 수행한다.</p>
+    <p>국방부 정책자료를 수집하고, 원문·표·도표를 근거로 질문에 답한다.</p>
   </header>
 
+  <nav class="tabs" role="tablist">
+    <button class="tab active" data-tab="ask" role="tab" aria-selected="true">질의응답</button>
+    <button class="tab" data-tab="crawl" role="tab" aria-selected="false">문서 수집</button>
+  </nav>
+
+  <div id="tab-ask" class="tabPanel">
+    <section class="card">
+      <h2>국방 정책자료 질의응답</h2>
+      <p class="hint" id="ragStatus">색인 상태 확인 중…</p>
+      <div class="askRow">
+        <textarea id="question" rows="2" maxlength="500" placeholder="예: 북한 특수작전군 병력 규모는? (Ctrl+Enter로 질문)"></textarea>
+        <div class="askSide">
+          <label>발간 연도<select id="askYear"><option value="">전체 (최신판 우선)</option></select></label>
+          <button id="askBtn">질문하기</button>
+        </div>
+      </div>
+      <div class="examples" id="examples"></div>
+    </section>
+
+    <section class="card" id="answerCard" hidden>
+      <div class="answerMeta" id="answerMeta"></div>
+      <div class="answer" id="answer"></div>
+      <div class="verifyWarn" id="verifyWarn" hidden></div>
+      <h3>근거 자료</h3>
+      <ol class="sources" id="sources"></ol>
+    </section>
+  </div>
+
+  <div id="tab-crawl" class="tabPanel" hidden>
   <section class="card">
     <h2>1. 수집 설정</h2>
     <div class="grid">
@@ -83,7 +112,9 @@
       <th>상태</th><th>페이지</th><th>제목</th><th>발간부서</th><th>발간일</th><th>카테고리</th><th>첨부</th><th>원문문자</th><th>URL</th>
     </tr></thead><tbody></tbody></table></div>
   </section>
+  </div>
 </div>
 <script src="/static/app.js"></script>
+<script src="/static/ask.js"></script>
 </body>
 </html>

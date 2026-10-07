@@ -109,3 +109,35 @@ API Key는 실행 중 메모리에서만 사용하며 `job_config.json`에는 �
 - 사이트 DOM이 개편되면 `crawler.py`의 목록/첨부 selector 휴리스틱을 조정한다.
 - JavaScript 전용 다운로드 버튼은 Playwright `expect_download()` fallback으로 처리한다.
 - 실제 공개/재배포 범위와 이용조건은 원문 사이트의 정책을 따른다.
+
+## RAG 데이터셋·질의응답 (v2)
+
+수집(`data/runs/`)과 데이터셋 생성을 분리했다. 모든 작업 폴더의 문서를 모아 하나의 데이터셋·색인을 만들고, 웹 UI의 **질의응답** 탭에서 질문한다.
+
+```bat
+:: 1) 데이터셋: 문서 선별(본문/부록 있으면 '전체' 제외, 영문본 제외) → 목차 기반 청킹 → 표·도표 추출
+python dataset_builder.py --title "2022년 국방백서"      :: --title 생략 시 전체 문서
+:: 2) 도표를 Qwen3-VL로 설명(결과는 dataset/vlm/에 캐시, 다시 실행하면 새 도표만 처리)
+python figure_enricher.py --concurrency 8
+:: 3) VLM 결과를 청크에 합치기
+python dataset_builder.py --title "2022년 국방백서"
+:: 4) 임베딩 + 색인 (Qdrant 로컬 + BM25). 바뀐 청크만 다시 임베딩
+python rag_index.py build
+:: 5) 웹 UI 실행 → 질의응답 탭
+python app.py
+```
+
+| 파일 | 역할 |
+|---|---|
+| `dataset_builder.py` | PDF 레이아웃(글자 크기·폰트)으로 장/절/항 제목, 본문, 각주, 표, 도표 캡션을 구분해 청크 생성 |
+| `figure_enricher.py` | 도표 영역을 잘라 Qwen3-VL로 설명·Markdown 표 생성. 영역의 PDF 글자를 함께 넣어 수치·명칭 오독을 줄임 |
+| `rag_index.py` | Qwen3-Embedding-8B 임베딩, Qdrant 로컬 모드, Kiwi+BM25, RRF 결합, Qwen3-Reranker-8B 재정렬 |
+| `rag_answer.py` | 근거로 답변 생성(EXAONE-4.0-32B). 상위 근거에 도표가 있으면 Qwen3-VL이 원본 이미지를 다시 확인. 근거에 없는 수치는 `unverified`로 표시 |
+| `rag_eval.py` | 질문·정답 세트 생성과 설정별 recall@k/MRR 비교 (`eval/report.md`) |
+
+생성물(`dataset/`, `vectordb/`, `eval/`)은 git에 올리지 않는다.
+
+주의
+- Qdrant 로컬 모드는 한 프로세스만 `vectordb/`를 열 수 있다. 웹 서버 실행 중에는 `rag_index.py build/search`를 함께 실행할 수 없으니 서버를 끄고 실행한다.
+- 질문 1건에 약 8~15초가 걸린다(검색·리랭킹 6~9초 + 생성 1~6초).
+- VLM이 만든 도표 설명에는 오류가 있을 수 있다. 답변 아래 근거 자료(도표 썸네일, 원문)로 확인한다.

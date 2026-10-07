@@ -4,7 +4,9 @@ import asyncio
 import csv
 import json
 import os
+import re
 import shutil
+import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
@@ -233,6 +235,88 @@ async def llm_test(req: LLMTestRequest):
         req.api_key or DEFAULT_LLM_API_KEY,
         req.model or DEFAULT_LLM_MODEL,
     )
+
+
+# ---------------------------------------------------------------------------
+# RAG 질의응답
+# ---------------------------------------------------------------------------
+
+RAG_DB_DIR = BASE_DIR / "vectordb"
+RAG_DATASET_DIR = BASE_DIR / "dataset"
+FIGURE_ID_RE = re.compile(r"^[0-9a-f]{20}$")
+_engine = None
+_engine_lock = threading.Lock()
+
+
+def _get_engine():
+    """검색 엔진은 무거워(색인 로드·형태소 분석기) 한 번만 만든다.
+    Qdrant 로컬 모드는 한 프로세스만 폴더를 열 수 있어, 서버 실행 중에는 rag_index.py CLI를 함께 쓸 수 없다."""
+    global _engine
+    with _engine_lock:
+        if _engine is None:
+            if not (RAG_DB_DIR / "qdrant").exists() or not (RAG_DB_DIR / "bm25.pkl").exists():
+                raise HTTPException(503, "검색 색인이 없다. dataset_builder.py → rag_index.py build 를 먼저 실행한다.")
+            from rag_answer import AnswerEngine
+            _engine = AnswerEngine(RAG_DB_DIR)
+        return _engine
+
+
+@app.on_event("startup")
+async def _warm_rag() -> None:
+    # 첫 질문이 느리지 않도록 색인을 미리 올린다(없으면 조용히 건너뜀)
+    if (RAG_DB_DIR / "bm25.pkl").exists():
+        threading.Thread(target=lambda: _safe(_get_engine), daemon=True).start()
+
+
+def _safe(fn):
+    try:
+        return fn()
+    except Exception:
+        return None
+
+
+class AskRequest(BaseModel):
+    question: str = Field(min_length=2, max_length=500)
+    k: int = Field(6, ge=1, le=10)
+    year: int | None = None
+
+
+@app.post("/api/ask")
+async def ask(req: AskRequest):
+    engine = await asyncio.to_thread(_get_engine)
+    try:
+        res = await asyncio.to_thread(engine.answer, req.question.strip(), req.k, req.year)
+    except Exception as e:
+        raise HTTPException(502, f"답변 생성 실패: {e!r}")
+    for s in res["sources"]:
+        s["image_url"] = f"/api/figures/{s['figure_id']}" if s.get("figure_id") else ""
+    return res
+
+
+@app.get("/api/figures/{figure_id}")
+async def figure_image(figure_id: str):
+    if not FIGURE_ID_RE.match(figure_id):
+        raise HTTPException(400, "잘못된 도표 ID")
+    path = RAG_DATASET_DIR / "figures" / f"{figure_id}.png"
+    if not path.exists():
+        raise HTTPException(404, "도표 이미지가 없다.")
+    return FileResponse(path, media_type="image/png")
+
+
+@app.get("/api/rag/status")
+async def rag_status():
+    stats_path = RAG_DATASET_DIR / "build_stats.json"
+    stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.exists() else {}
+    titles = sorted({f["title"] for f in stats.get("files", [])})
+    years = sorted({int(y) for t in titles for y in re.findall(r"(19[5-9]\d|20[0-4]\d)", t)}, reverse=True)
+    return {
+        "index_ready": (RAG_DB_DIR / "bm25.pkl").exists(),
+        "engine_loaded": _engine is not None,
+        "documents": titles,
+        "years": years,
+        "chunks": stats.get("chunks", 0),
+        "figure_chunks": stats.get("figure_chunks", 0),
+    }
 
 
 if __name__ == "__main__":

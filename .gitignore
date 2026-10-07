@@ -6,6 +6,9 @@
 # 크롤링/수집 결과 (다운로드 문서, CSV/JSONL, RAG 청크, 로그)
 data/
 *.zip
+# RAG 데이터셋과 벡터DB (dataset_builder.py / rag_index.py가 생성)
+dataset/
+vectordb/
 
 # Python
 __pycache__/
@@ -19,3 +22,5 @@ venv/
 .idea/
 Thumbs.db
 .DS_Store
+# 검색 평가 산출물 (rag_eval.py)
+eval/

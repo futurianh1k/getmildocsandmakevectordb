@@ -1,0 +1,675 @@
+"""수집된 문서(data/runs/*)로 RAG용 청크 데이터셋을 만든다.
+
+단계
+1. 문서 선별: 여러 작업 폴더의 같은 문서는 하나로, 본문/부록이 있으면 '전체' 파일 제외, 영문본 제외(옵션)
+2. PDF 레이아웃 분석(PyMuPDF): 글자 크기/폰트로 장·절·항 제목, 본문, 각주, 도표 캡션/라벨을 구분
+   - 쪽번호/머리말/꼬리말, 본문 영역 밖의 세로 탭(제/1/장) 제거
+3. 목차 기반 청킹: 장 > 절 > 항 단위로 문장 경계에서 자르고, 페이지 범위와 section_path를 기록
+4. 도표 청크: 캡션 + PDF 텍스트 라벨(수치)을 묶어 figure 청크로 저장 (VLM 설명은 후속 단계에서 추가)
+
+사용: python dataset_builder.py --runs data/runs --out dataset [--title "2022년 국방백서"] [--include-en]
+"""
+from __future__ import annotations
+
+import argparse
+import collections
+import hashlib
+import json
+import re
+import statistics
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Iterable
+
+import pymupdf
+
+# ---------------------------------------------------------------------------
+# 1. 문서 선별
+# ---------------------------------------------------------------------------
+
+EN_RE = re.compile(r"영문|english|\beng\b", re.I)
+EDITION_RE = [("전체", re.compile(r"전체|합본|full", re.I)),
+              ("본문", re.compile(r"본문|main", re.I)),
+              ("부록", re.compile(r"부록|appendix|annex", re.I))]
+YEAR_RE = re.compile(r"(19[5-9]\d|20[0-4]\d)")
+
+
+def _edition(name: str) -> str:
+    for ed, rx in EDITION_RE:
+        if rx.search(name):
+            return ed
+    return ""
+
+
+def _lang(name: str) -> str:
+    return "en" if EN_RE.search(name) else "ko"
+
+
+def load_documents(runs_root: Path) -> list[dict]:
+    """모든 작업 폴더의 documents.jsonl에서 문서를 모으고 source_url 기준으로 최신 1건만 남긴다."""
+    docs: dict[str, dict] = {}
+    for jsonl in sorted(runs_root.glob("*/documents.jsonl")):
+        for line in jsonl.read_text(encoding="utf-8", errors="ignore").splitlines():
+            try:
+                d = json.loads(line)
+            except Exception:
+                continue
+            if d.get("status") not in {"OK", "PARTIAL"}:
+                continue
+            atts = [a for a in d.get("attachments") or [] if Path(a.get("local_path", "")).exists()]
+            if not atts:
+                continue
+            d["attachments"] = atts
+            d["run_id"] = jsonl.parent.name
+            docs[d["source_url"]] = d  # 정렬된 순서이므로 나중 작업이 덮어쓴다
+    return list(docs.values())
+
+
+def select_files(doc: dict, include_en: bool) -> list[dict]:
+    """문서의 첨부 중 데이터셋에 넣을 PDF를 고른다."""
+    files = []
+    for a in doc["attachments"]:
+        path = Path(a.get("converted_pdf_path") or a["local_path"])
+        if path.suffix.lower() != ".pdf":
+            continue
+        name = f"{a.get('display_title', '')} {path.stem}"
+        files.append({"path": path, "name": path.name, "lang": _lang(name), "edition": _edition(name),
+                      "sha256": a.get("sha256", "")})
+    if not include_en:
+        files = [f for f in files if f["lang"] == "ko"]
+    out = []
+    for lang in {f["lang"] for f in files}:
+        same = [f for f in files if f["lang"] == lang]
+        if any(f["edition"] in {"본문", "부록"} for f in same):
+            same = [f for f in same if f["edition"] != "전체"]
+        out.extend(same)
+    # 같은 파일 내용(sha256)은 한 번만
+    seen, uniq = set(), []
+    for f in sorted(out, key=lambda f: f["name"]):
+        key = f["sha256"] or str(f["path"])
+        if key not in seen:
+            seen.add(key)
+            uniq.append(f)
+    return uniq
+
+
+# ---------------------------------------------------------------------------
+# 2. PDF 레이아웃 분석
+# ---------------------------------------------------------------------------
+
+CHAPTER_RE = re.compile(r"^(제\s*\d+\s*[장편부]|PART\s*\d+|Chapter\s*\d+)\b", re.I)
+NUMBERED_RE = re.compile(r"^\d{1,2}\.\s*\S")
+CAPTION_RE = re.compile(r"^[\[<〈]?\s*(도표|표|그림|사진|Table|Figure|Chart)\s*[-–]?\s*[\dA-Za-z]+(?:\s*[-–.]\s*\d+)*\s*[\]>〉]?")
+REFERENCE_TAIL_RE = re.compile(r"^\s*(?:과|와|에서|에|을|를|은|는|의|으로|로|및|참조|이|가)(?![가-힣])")
+
+
+def is_caption(text: str) -> bool:
+    """[도표 1-3] 제목 형태만 캡션. 뒤에 조사가 오면 본문 속 참조("[도표 1-5]와 같다.")다."""
+    m = CAPTION_RE.match(text)
+    return bool(m) and not REFERENCE_TAIL_RE.match(text[m.end():])
+FOOTNOTE_MARK_RE = re.compile(r"^(\d{1,3})\)\s*(.*)$")
+PAGE_NO_RE = re.compile(r"^\s*\d{1,4}\s*$")
+SENT_END_RE = re.compile(r"(?<=[다요음함됨임.!?])\s+")
+# 줄바꿈 경계에서 띄어쓰기를 넣을 앞줄 끝 글자(조사·어미)
+SPACE_AFTER = set("은는을를의에와과로고며면된될할및등게")
+# 다음 줄이 조사로 시작하면 붙인다 (전원회의|에서)
+PARTICLE_START = set("에을를은는와과로의")
+
+
+@dataclass
+class Line:
+    page: int
+    x0: float
+    y0: float
+    x1: float
+    y1: float
+    size: float
+    font: str
+    text: str
+    kind: str = "body"  # body|heading|footnote|small|drop
+
+
+@dataclass
+class Figure:
+    page: int
+    caption: str
+    labels: list[str] = field(default_factory=list)
+    bbox: list[float] = field(default_factory=list)
+    kind: str = "figure"  # figure|table
+
+
+def _page_lines(page, pno: int) -> list[Line]:
+    out = []
+    for b in page.get_text("dict")["blocks"]:
+        if b.get("type") != 0:
+            continue
+        for l in b["lines"]:
+            spans = [s for s in l["spans"] if s["text"].strip()]
+            if not spans:
+                continue
+            text = "".join(s["text"] for s in l["spans"]).strip()
+            main = max(spans, key=lambda s: len(s["text"].strip()))
+            x0, y0, x1, y1 = l["bbox"]
+            out.append(Line(pno, x0, y0, x1, y1, round(main["size"], 1), main["font"], text))
+    return out
+
+
+def _find_table_boxes(page) -> list[tuple[float, float, float, float]]:
+    """괘선으로 그려진 표 영역. 셀 내용은 병합 셀 처리 오류가 있어 쓰지 않고 영역만 쓴다."""
+    if len(page.get_drawings()) < 6:
+        return []
+    try:
+        tabs = page.find_tables(strategy="lines").tables
+    except Exception:
+        return []
+    return [tuple(t.bbox) for t in tabs if t.row_count >= 2 and t.col_count >= 2]
+
+
+def _join_lines(prev: str, nxt: str) -> str:
+    """PDF 줄바꿈을 이어 붙인다. 한국어는 단어 중간에서도 줄이 바뀌므로 앞줄 끝 글자로 띄어쓰기를 판단한다."""
+    if not prev:
+        return nxt
+    a, b = prev[-1], nxt[:1]
+    hangul_b = "가" <= b <= "힣"
+    if prev.endswith("-") and a.isascii() and b.isascii() and b.isalpha():
+        return prev[:-1] + nxt  # 영문 하이픈 줄바꿈
+    if a.isdigit() and hangul_b:
+        return prev + nxt  # 2022|년
+    if hangul_b and b in PARTICLE_START and "가" <= a <= "힣":
+        return prev + nxt
+    if a in SPACE_AFTER or not ("가" <= a <= "힣") or not hangul_b:
+        return prev + " " + nxt
+    return prev + nxt
+
+
+def _norm_repeat(text: str) -> str:
+    return re.sub(r"\d+", "#", re.sub(r"\s+", "", text))
+
+
+class PdfAnalyzer:
+    def __init__(self, path: Path):
+        self.path = path
+        self.doc = pymupdf.open(path)
+        self.lines: list[Line] = []
+        self.table_boxes: dict[int, list[tuple[float, float, float, float]]] = {}
+        for pno, page in enumerate(self.doc, start=1):
+            self.lines.extend(_page_lines(page, pno))
+            self.table_boxes[pno] = _find_table_boxes(page)
+        self._stats()
+        self._classify()
+
+    def _stats(self) -> None:
+        by_size: collections.Counter = collections.Counter()
+        by_font: collections.Counter = collections.Counter()
+        for l in self.lines:
+            by_size[l.size] += len(l.text)
+            by_font[l.font] += len(l.text)
+        self.body_size = by_size.most_common(1)[0][0] if by_size else 10.0
+        body_fonts = collections.Counter()
+        for l in self.lines:
+            if abs(l.size - self.body_size) <= 0.3:
+                body_fonts[l.font] += len(l.text)
+        self.body_font = body_fonts.most_common(1)[0][0] if body_fonts else ""
+        # 머리말/꼬리말: 페이지 위아래 띠에서 여러 페이지에 반복되는 줄
+        n_pages = max(1, len(self.doc))
+        band = collections.Counter()
+        for l in self.lines:
+            h = self.doc[l.page - 1].rect.height
+            if l.y1 < h * 0.08 or l.y0 > h * 0.92:
+                band[_norm_repeat(l.text)] += 1
+        # 장마다 바뀌는 머리말(제1장 안보환경 025)도 잡도록 기준을 낮게 둔다.
+        self.repeating = {k for k, v in band.items() if v >= max(3, n_pages * 0.02)}
+
+    def _classify(self) -> None:
+        body = self.body_size
+        per_page: dict[int, list[Line]] = collections.defaultdict(list)
+        for l in self.lines:
+            per_page[l.page].append(l)
+        for pno, lines in per_page.items():
+            page = self.doc[pno - 1]
+            h = page.rect.height
+            body_lines = [l for l in lines if abs(l.size - body) <= 0.3 and len(l.text) > 8]
+            col_x0 = min((l.x0 for l in body_lines), default=0)
+            col_x1 = max((l.x1 for l in body_lines), default=page.rect.width)
+            boxes = self.table_boxes.get(pno, [])
+            for l in lines:
+                in_band = l.y1 < h * 0.08 or l.y0 > h * 0.92
+                cx, cy = (l.x0 + l.x1) / 2, (l.y0 + l.y1) / 2
+                if in_band and (_norm_repeat(l.text) in self.repeating or PAGE_NO_RE.match(l.text)):
+                    l.kind = "drop"
+                elif any(b[0] <= cx <= b[2] and b[1] <= cy <= b[3] for b in boxes) and not is_caption(l.text):
+                    l.kind = "table"
+                elif len(l.text) <= 2 and (l.x0 > col_x1 + 5 or l.x1 < col_x0 - 5):
+                    l.kind = "drop"  # 본문 영역 밖 세로 탭(제/1/장)
+                elif l.size >= body + 1.4 and len(l.text) <= 60:
+                    l.kind = "heading"
+                elif is_caption(l.text):
+                    l.kind = "caption"
+                elif l.size < body * 0.88:
+                    l.kind = "small"
+                elif (l.font != self.body_font and abs(l.size - body) <= 1.0 and len(l.text) <= 40
+                      and not l.text.endswith(("다.", "다", ".", ","))):
+                    l.kind = "minor"  # 본문 크기의 고딕 소제목
+                else:
+                    l.kind = "body"
+            self._classify_small(lines)
+
+    @staticmethod
+    def _classify_small(lines: list[Line]) -> None:
+        """작은 글씨 줄 중 각주(28) ...)와 그 이어지는 줄을 footnote로 표시한다."""
+        smalls = sorted([l for l in lines if l.kind == "small"], key=lambda l: (round(l.x0), l.y0))
+        current_x = None
+        last_y = -1.0
+        for l in smalls:
+            if FOOTNOTE_MARK_RE.match(l.text):
+                l.kind = "footnote"
+                current_x, last_y = l.x0, l.y1
+            elif current_x is not None and abs(l.x0 - current_x) < 3 and 0 <= l.y0 - last_y < l.size * 1.6:
+                l.kind = "footnote"
+                last_y = l.y1
+            else:
+                current_x = None
+
+    # -- 결과 구성 ------------------------------------------------------------
+
+    def figures(self) -> list[Figure]:
+        """캡션별로 같은 페이지의 작은 글씨 라벨을 모은다. 라벨은 행(y) 단위로 ' | '로 묶는다."""
+        out: list[Figure] = []
+        per_page: dict[int, list[Line]] = collections.defaultdict(list)
+        for l in self.lines:
+            per_page[l.page].append(l)
+        for pno, lines in sorted(per_page.items()):
+            caps = sorted([l for l in lines if l.kind == "caption"], key=lambda l: l.y0)
+            # 표: 영역 안의 줄을 행 단위로 묶고, 영역 바로 위(60pt 이내)의 캡션을 붙인다
+            for box in self.table_boxes.get(pno, []):
+                cells = [l for l in lines if l.kind == "table"
+                         and box[0] <= (l.x0 + l.x1) / 2 <= box[2] and box[1] <= (l.y0 + l.y1) / 2 <= box[3]]
+                if not cells:
+                    continue
+                above = [c for c in caps if c.y1 <= box[1] + 3 and box[1] - c.y1 < 60]
+                cap = above[-1] if above else None
+                if cap is not None:
+                    caps.remove(cap)
+                out.append(Figure(pno, cap.text if cap else "", _rows(cells),
+                                  [round(v, 1) for v in box], kind="table"))
+            labels = [l for l in lines if l.kind == "small"]
+            if not caps:
+                if sum(len(l.text) for l in labels) >= 40:
+                    caps = []
+                    out.append(Figure(pno, "", _rows(labels), _bbox(labels)))
+                continue
+            groups: dict[int, list[Line]] = {i: [] for i in range(len(caps))}
+            for lab in labels:
+                above = [i for i, c in enumerate(caps) if c.y0 <= lab.y0]
+                idx = above[-1] if above else 0
+                groups[idx].append(lab)
+            for i, c in enumerate(caps):
+                out.append(Figure(pno, c.text, _rows(groups[i]), _bbox([c] + groups[i])))
+        return out
+
+    def blocks(self) -> list[dict]:
+        """읽기 순서의 블록 목록: heading/minor/para/footnote. para는 줄을 이어 붙인 문단이다."""
+        out: list[dict] = []
+        per_page: dict[int, list[Line]] = collections.defaultdict(list)
+        for l in self.lines:
+            if l.kind in {"heading", "minor", "body", "footnote"}:
+                per_page[l.page].append(l)
+        for pno in sorted(per_page):
+            lines = per_page[pno]
+            main = sorted([l for l in lines if l.kind != "footnote"], key=lambda l: (round(l.y0), l.x0))
+            body_lines = [l for l in main if l.kind == "body"]
+            right = statistics.median(sorted(l.x1 for l in body_lines)[-max(1, len(body_lines) // 3):]) if body_lines else 0
+            gaps = [b.y0 - a.y0 for a, b in zip(body_lines, body_lines[1:]) if 0 < b.y0 - a.y0 < 40]
+            step = statistics.median(gaps) if gaps else self.body_size * 1.8
+            para: dict | None = None
+            prev: Line | None = None
+            for l in main:
+                if l.kind in {"heading", "minor"}:
+                    para = None
+                    if out and out[-1]["type"] == l.kind and out[-1]["page"] == pno and out[-1]["size"] == l.size \
+                            and prev is not None and prev.kind == l.kind and l.y0 - prev.y1 < l.size * 1.2:
+                        out[-1]["text"] += " " + l.text  # 여러 줄 제목
+                    else:
+                        out.append({"type": l.kind, "page": pno, "size": l.size, "text": l.text})
+                else:
+                    new_para = (
+                        para is None
+                        or prev is None
+                        or prev.kind != "body"
+                        or l.y0 - prev.y0 > step * 1.5
+                        or (right and prev.x1 < right - 15)  # 앞줄이 짧게 끝나면 문단 끝
+                    )
+                    if new_para:
+                        para = {"type": "para", "page": pno, "page_end": pno, "text": l.text}
+                        out.append(para)
+                    else:
+                        para["text"] = _join_lines(para["text"], l.text)
+                prev = l
+            # 각주는 페이지 끝에 붙인다
+            notes = sorted([l for l in lines if l.kind == "footnote"], key=lambda l: (round(l.x0), l.y0))
+            cur = None
+            for l in notes:
+                if FOOTNOTE_MARK_RE.match(l.text) or cur is None:
+                    cur = {"type": "footnote", "page": pno, "text": l.text}
+                    out.append(cur)
+                else:
+                    cur["text"] = _join_lines(cur["text"], l.text)
+        # 페이지를 넘어 이어지는 문단 합치기: 앞 페이지 마지막 문단이 문장 중간에서 끝나면
+        merged: list[dict] = []
+        for b in out:
+            last_para = next((m for m in reversed(merged) if m["type"] == "para"), None)
+            if (b["type"] == "para" and last_para is not None and merged and merged[-1] is last_para
+                    and b["page"] == last_para["page_end"] + 1 and not re.search(r"[.!?다]$", last_para["text"])):
+                last_para["text"] = _join_lines(last_para["text"], b["text"])
+                last_para["page_end"] = b["page"]
+                continue
+            merged.append(b)
+        return merged
+
+    def heading_level(self, block: dict) -> int:
+        text, size = block["text"], block["size"]
+        if block["type"] == "minor":
+            return 4
+        if CHAPTER_RE.match(text):
+            return 1
+        if NUMBERED_RE.match(text):
+            return 3
+        if size >= self.body_size * 1.6:
+            return 2
+        return 4
+
+
+def _rows(lines: list[Line]) -> list[str]:
+    rows: list[list[Line]] = []
+    for l in sorted(lines, key=lambda l: (l.y0, l.x0)):
+        if rows and abs(rows[-1][0].y0 - l.y0) < l.size * 0.6:
+            rows[-1].append(l)
+        else:
+            rows.append([l])
+    return [" | ".join(x.text for x in sorted(r, key=lambda x: x.x0)) for r in rows]
+
+
+def _bbox(lines: list[Line]) -> list[float]:
+    if not lines:
+        return []
+    return [round(min(l.x0 for l in lines), 1), round(min(l.y0 for l in lines), 1),
+            round(max(l.x1 for l in lines), 1), round(max(l.y1 for l in lines), 1)]
+
+
+# ---------------------------------------------------------------------------
+# 3. 목차 기반 청킹
+# ---------------------------------------------------------------------------
+
+@dataclass
+class Section:
+    path: list[str]
+    units: list[tuple[str, int]] = field(default_factory=list)  # (문장/소제목, 페이지)
+
+
+def build_sections(an: PdfAnalyzer, page_path: dict[int, str] | None = None) -> list[Section]:
+    """page_path가 주어지면 각 페이지에서 마지막으로 유효했던 section_path를 기록한다(도표/표용)."""
+    sections: list[Section] = []
+    stack: list[str] = ["", "", ""]  # 장, 절, 항
+    cur = Section(path=["앞부분"])
+    pending_chapter = False
+    for b in an.blocks():
+        if page_path is not None:
+            page_path[b["page"]] = " > ".join(cur.path)
+        if b["type"] in {"heading", "minor"}:
+            level = an.heading_level(b)
+            if level == 4:
+                pending_chapter = False
+                cur.units.append((f"■ {b['text']}", b["page"]))
+                continue
+            if pending_chapter and level == 2 and not CHAPTER_RE.match(b["text"]):
+                stack[0] = f"{stack[0]} {b['text']}"  # 장 번호 뒤의 장 제목
+                cur.path = [stack[0]]
+                continue
+            if cur.units:
+                sections.append(cur)
+            stack[level - 1] = b["text"]
+            for i in range(level, 3):
+                stack[i] = ""
+            pending_chapter = level == 1
+            cur = Section(path=[s for s in stack if s])
+            if page_path is not None:
+                page_path[b["page"]] = " > ".join(cur.path)
+            continue
+        pending_chapter = False
+        text = b["text"].strip()
+        if not text:
+            continue
+        if b["type"] == "footnote":
+            cur.units.append((f"[주] {text}", b["page"]))
+            continue
+        for sent in SENT_END_RE.split(text):
+            if sent.strip():
+                cur.units.append((sent.strip(), b["page"]))
+    if cur.units:
+        sections.append(cur)
+    return sections
+
+
+def chunk_section(sec: Section, target: int, max_len: int, min_len: int) -> list[dict]:
+    chunks: list[dict] = []
+    buf: list[tuple[str, int]] = []
+
+    def flush():
+        if buf:
+            chunks.append({"text": " ".join(t for t, _ in buf), "page_start": min(p for _, p in buf),
+                           "page_end": max(p for _, p in buf)})
+
+    size = 0
+    for text, page in sec.units:
+        if text.startswith("■ ") and size >= target * 0.6:
+            flush()  # 충분히 모였으면 소제목에서 끊는다
+            buf, size = [], 0
+        if size + len(text) > max_len and size >= min_len:
+            flush()
+            # 겹침: 앞 청크의 마지막 문장(소제목/주석 제외, 200자 이하)
+            tail = buf[-1] if buf and not buf[-1][0].startswith(("■ ", "[주]")) and len(buf[-1][0]) <= 200 else None
+            buf, size = ([tail] if tail else []), (len(tail[0]) if tail else 0)
+        buf.append((text, page))
+        size += len(text) + 1
+        if size >= target and text.endswith(("다.", ".", "다", "음.", "함.")):
+            flush()
+            tail = buf[-1] if len(buf[-1][0]) <= 200 else None
+            buf, size = ([tail] if tail else []), (len(tail[0]) if tail else 0)
+    if buf and (not chunks or size > len(buf[0][0]) + 1 or len(buf) > 1):
+        flush()
+    # 너무 짧은 마지막 청크는 앞 청크에 붙인다
+    if len(chunks) >= 2 and len(chunks[-1]["text"]) < min_len:
+        last = chunks.pop()
+        chunks[-1]["text"] += " " + last["text"]
+        chunks[-1]["page_end"] = max(chunks[-1]["page_end"], last["page_end"])
+    return chunks
+
+
+# ---------------------------------------------------------------------------
+# 실행
+# ---------------------------------------------------------------------------
+
+def _split_rows(rows: list[str], max_len: int, header_rows: int = 2) -> list[list[str]]:
+    """긴 표는 행 단위로 나누고 각 조각 앞에 머리행을 반복한다."""
+    if sum(len(r) + 1 for r in rows) <= max_len * 1.5 or len(rows) <= header_rows + 1:
+        return [rows]
+    header, body = rows[:header_rows], rows[header_rows:]
+    parts, cur, size = [], [], sum(len(r) + 1 for r in header)
+    for r in body:
+        if cur and size + len(r) > max_len:
+            parts.append(header + cur)
+            cur, size = [], sum(len(x) + 1 for x in header)
+        cur.append(r)
+        size += len(r) + 1
+    if cur:
+        parts.append(header + cur)
+    return parts
+
+
+def _load_vlm(vlm_dir: Path, figure_id: str) -> dict | None:
+    """figure_enricher.py가 만든 VLM 결과(dataset/vlm/<figure_id>.json)."""
+    path = Path(vlm_dir) / f"{figure_id}.json"
+    if not path.exists():
+        return None
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
+    except Exception:
+        return None
+
+
+def _vlm_parts(fig: Figure, vlm: dict, max_len: int) -> tuple[list[str], dict]:
+    """VLM 설명 + Markdown 표 + 원본 PDF 글자로 도표 청크 텍스트를 만든다. 긴 표는 행 단위로 나눈다."""
+    title = fig.caption or vlm.get("title") or ""
+    head = "\n".join(x for x in (title, vlm.get("description", "").strip()) if x)
+    pdf_text = " / ".join(vlm.get("pdf_text") or fig.labels)
+    pdf_line = f"(원본 글자) {pdf_text[:1200]}" if pdf_text else ""
+    table = (vlm.get("table_markdown") or "").strip()
+    rows = [r for r in table.splitlines() if r.strip()]
+    if not rows:
+        parts = ["\n".join(x for x in (head, pdf_line) if x)]
+    else:
+        parts = []
+        for k, piece in enumerate(_split_rows(rows, max_len)):
+            parts.append("\n".join(x for x in (head if k == 0 else title, "\n".join(piece),
+                                                pdf_line if k == 0 else "") if x))
+    extra = {
+        "image_path": vlm.get("image_path", ""),
+        "visual_type": vlm.get("visual_type", ""),
+        "keywords": vlm.get("keywords") or [],
+        "vlm_model": vlm.get("model", ""),
+        "vlm_unverified_numbers": vlm.get("unverified_numbers") or [],
+    }
+    return parts, extra
+
+
+def _chunk_id(*parts: Any) -> str:
+    return hashlib.sha1("|".join(str(p) for p in parts).encode("utf-8")).hexdigest()[:20]
+
+
+def _norm_hash(text: str) -> str:
+    return hashlib.sha1(re.sub(r"\s+", "", text).encode("utf-8")).hexdigest()
+
+
+def build(runs_root: Path, out_dir: Path, title_filter: str = "", include_en: bool = False,
+          target: int = 700, max_len: int = 1000, min_len: int = 150, vlm_dir: Path | None | str = "auto") -> dict:
+    """vlm_dir: VLM 결과 폴더. 'auto'면 out_dir/vlm, None이면 VLM 결과를 쓰지 않는다(평가용 비교)."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    if vlm_dir == "auto":
+        vlm_dir = out_dir / "vlm"
+    docs = load_documents(runs_root)
+    if title_filter:
+        docs = [d for d in docs if title_filter in d.get("title", "")]
+    chunks: list[dict] = []
+    figures: list[dict] = []
+    seen_text: set[str] = set()
+    stats: dict[str, Any] = {"documents": len(docs), "files": [], "dropped_duplicates": 0}
+    for d in docs:
+        year_m = YEAR_RE.search(d.get("title", "")) or YEAR_RE.search(d.get("publication_date", ""))
+        year = int(year_m.group(1)) if year_m else None
+        doc_id = hashlib.sha1(d["source_url"].encode("utf-8")).hexdigest()[:16]
+        base = {
+            "document_id": doc_id, "title": d.get("title", ""), "category": d.get("category", ""),
+            "department": d.get("department", ""), "publication_date": d.get("publication_date", ""),
+            "year": year, "source_url": d["source_url"],
+        }
+        for f in select_files(d, include_en):
+            an = PdfAnalyzer(f["path"])
+            n_before = len(chunks)
+            meta = {**base, "source_file": f["name"], "source_path": str(f["path"]), "lang": f["lang"], "edition": f["edition"]}
+            page_path: dict[int, str] = {}
+            sections = build_sections(an, page_path)
+
+            def path_at(page: int) -> str:
+                for p in range(page, 0, -1):  # 그 페이지에 제목이 없으면 앞 페이지 것을 쓴다
+                    if p in page_path:
+                        return page_path[p]
+                return ""
+
+            for sec in sections:
+                section_path = " > ".join(sec.path)
+                for i, c in enumerate(chunk_section(sec, target, max_len, min_len)):
+                    h = _norm_hash(c["text"])
+                    if h in seen_text:
+                        stats["dropped_duplicates"] += 1
+                        continue
+                    seen_text.add(h)
+                    header = f"[{d.get('title', '')}{' ' + f['edition'] if f['edition'] else ''} | {section_path}]"
+                    chunks.append({
+                        "chunk_id": _chunk_id(doc_id, f["name"], section_path, c["page_start"], i, h[:8]),
+                        **meta, "content_type": "text", "section_path": section_path,
+                        "page_start": c["page_start"], "page_end": c["page_end"],
+                        "text": c["text"], "embed_text": f"{header}\n{c['text']}",
+                    })
+            for fig in an.figures():
+                body = "\n".join(fig.labels)
+                if not fig.caption and len(body) < 40:
+                    continue
+                h = _norm_hash(fig.caption + body)
+                if h in seen_text:
+                    stats["dropped_duplicates"] += 1
+                    continue
+                seen_text.add(h)
+                fid = _chunk_id(doc_id, f["name"], fig.kind, fig.page, fig.caption, h[:8])
+                rec = {**meta, "figure_id": fid, "kind": fig.kind, "page": fig.page, "caption": fig.caption,
+                       "pdf_labels": fig.labels, "bbox": fig.bbox}
+                figures.append(rec)
+                label = "표" if fig.kind == "table" else "도표"
+                spath = path_at(fig.page)
+                rec["section_path"] = spath
+                vlm = _load_vlm(vlm_dir, fid) if vlm_dir else None
+                extra: dict[str, Any] = {}
+                if vlm:
+                    parts, extra = _vlm_parts(fig, vlm, max_len)
+                    stats["vlm_applied"] = stats.get("vlm_applied", 0) + 1
+                else:
+                    parts = [(fig.caption + "\n" + "\n".join(p)).strip() for p in _split_rows(fig.labels, max_len)]
+                for j, text in enumerate(parts):
+                    chunks.append({
+                        "chunk_id": fid if j == 0 else f"{fid}-{j}", **meta, "content_type": fig.kind,
+                        "section_path": spath, "page_start": fig.page, "page_end": fig.page, "figure_id": fid,
+                        **extra, "text": text,
+                        "embed_text": f"[{d.get('title', '')} | {spath} | p.{fig.page} {label}]\n{text}",
+                    })
+            stats["files"].append({"title": d.get("title", ""), "file": f["name"], "lang": f["lang"], "edition": f["edition"],
+                                   "pages": len(an.doc), "body_size": an.body_size, "chunks": len(chunks) - n_before})
+    _write_jsonl(out_dir / "chunks.jsonl", chunks)
+    _write_jsonl(out_dir / "figures.jsonl", figures)
+    lens = [len(c["text"]) for c in chunks if c["content_type"] == "text"]
+    stats.update({
+        "chunks": len(chunks),
+        "text_chunks": len(lens),
+        "figure_chunks": len(chunks) - len(lens),
+        "text_len_median": statistics.median(lens) if lens else 0,
+        "text_len_max": max(lens) if lens else 0,
+        "text_short_lt150": sum(1 for x in lens if x < 150),
+    })
+    (out_dir / "build_stats.json").write_text(json.dumps(stats, ensure_ascii=False, indent=2), encoding="utf-8")
+    return stats
+
+
+def _write_jsonl(path: Path, rows: Iterable[dict]) -> None:
+    with path.open("w", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--runs", default="data/runs")
+    ap.add_argument("--out", default="dataset")
+    ap.add_argument("--title", default="", help="제목에 이 문자열이 포함된 문서만 (시범 실행용)")
+    ap.add_argument("--include-en", action="store_true", help="영문본도 포함")
+    ap.add_argument("--target", type=int, default=700)
+    ap.add_argument("--max-len", type=int, default=1000)
+    ap.add_argument("--min-len", type=int, default=150)
+    ap.add_argument("--vlm-dir", default="auto", help="VLM 결과 폴더 (기본: <out>/vlm, 'none'이면 사용 안 함)")
+    a = ap.parse_args()
+    vlm_dir = None if a.vlm_dir == "none" else (a.vlm_dir if a.vlm_dir == "auto" else Path(a.vlm_dir))
+    stats = build(Path(a.runs), Path(a.out), a.title, a.include_en, a.target, a.max_len, a.min_len, vlm_dir)
+    print(json.dumps({k: v for k, v in stats.items() if k != "files"}, ensure_ascii=False, indent=2))
+    for f in stats["files"]:
+        print(f"  {f['title']} / {f['file']} [{f['lang']} {f['edition']}] p{f['pages']} body={f['body_size']} -> {f['chunks']} chunks")
+
+
+if __name__ == "__main__":
+    main()
