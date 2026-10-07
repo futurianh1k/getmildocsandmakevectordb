@@ -1,0 +1,21 @@
+# 비밀값 (LLM_API_KEY 등)
+.env
+.env.*
+!.env.example
+
+# 크롤링/수집 결과 (다운로드 문서, CSV/JSONL, RAG 청크, 로그)
+data/
+*.zip
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# IDE / OS
+.vscode/
+.idea/
+Thumbs.db
+.DS_Store

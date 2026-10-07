@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>국방부 정책자료집 수집·RAG 구축기</title>
+  <link rel="stylesheet" href="/static/styles.css" />
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <h1>국방부 정책자료집 수집·RAG 구축기</h1>
+    <p>Playwright로 목록 → 상세 → 첨부 다운로드 → 메타데이터/원문 추출 → RAG 청크 생성을 자동 수행한다.</p>
+  </header>
+
+  <section class="card">
+    <h2>1. 수집 설정</h2>
+    <div class="grid">
+      <label class="span2">시작 URL<input id="start_url" value="https://www.mnd.go.kr/mnd/173/subview.do"></label>
+      <label class="span2">출력 루트<input id="output_root" value="data/runs"></label>
+      <label>카테고리<input id="category" value="전체" title="전체 = 모든 분류를 하나씩 수집. 특정 분류만: 국방백서, 병 복지 길라잡이 (쉼표 구분)"></label>
+      <label>페이지 제한 (0=전체)<input id="max_pages" type="number" min="0" value="0"></label>
+      <label>문서 제한 (0=전체)<input id="max_items" type="number" min="0" value="0"></label>
+      <label>문서 간 대기(초)<input id="delay_sec" type="number" min="0.2" step="0.1" value="1.2"></label>
+      <label>타임아웃(ms)<input id="timeout_ms" type="number" value="30000"></label>
+      <label class="check"><input id="headless" type="checkbox" checked> Headless 실행</label>
+      <label class="check"><input id="overwrite" type="checkbox"> 덮어쓰기 (해제 시 이전 작업에서 받은 문서는 건너뜀)</label>
+    </div>
+  </section>
+
+  <section class="card">
+    <h2>2. PDF 변환·RAG</h2>
+    <div class="grid">
+      <label class="check"><input id="convert_to_pdf" type="checkbox" checked> HWP/HWPX/Office → PDF 변환 시도 (LibreOffice)</label>
+      <label class="check"><input id="enable_rag" type="checkbox" checked> RAG 청크 생성</label>
+      <label>청크 크기(문자)<input id="chunk_size" type="number" value="1200"></label>
+      <label>청크 중첩(문자)<input id="chunk_overlap" type="number" value="150"></label>
+    </div>
+    <p class="hint">원본 첨부는 항상 보존한다. PDF는 pypdf, HWPX는 XML, HWP는 hwp5txt가 있으면 원문 추출한다. LibreOffice가 있으면 Office/HWP 계열의 PDF 변환도 시도한다.</p>
+  </section>
+
+  <section class="card">
+    <h2>3. Furiosa AI LLM (선택)</h2>
+    <div class="grid">
+      <label class="check"><input id="use_llm" type="checkbox"> 메타데이터·목차 누락값 보강에 LLM 사용</label>
+      <span></span>
+      <label>Endpoint<input id="llm_endpoint" value="https://endpoint.access.furiosa.dev/v1" placeholder="https://your-endpoint.example/v1"></label>
+      <label>Model<input id="llm_model" value="furiosa-ai/gpt-oss-120b" placeholder="모델 ID"></label>
+      <label class="span2">API Key<input id="llm_api_key" type="password" autocomplete="off" placeholder="비워두면 서버 .env의 LLM_API_KEY 사용 (job_config.json에는 저장되지 않음)"></label>
+    </div>
+    <div class="actions"><button id="llmTest" class="secondary">LLM 연결 테스트</button><span id="llmMsg"></span></div>
+  </section>
+
+  <section class="card controls">
+    <button id="startBtn">수집 시작</button>
+    <button id="stopBtn" class="danger" disabled>중지 요청</button>
+    <span id="jobId"></span>
+  </section>
+
+  <section class="card" id="statusCard">
+    <h2>4. 실행 상태</h2>
+    <div class="stats">
+      <div><b id="status">IDLE</b><span>상태</span></div>
+      <div><b id="processed">0</b><span>처리</span></div>
+      <div><b id="ok">0</b><span>정상</span></div>
+      <div><b id="partial">0</b><span>부분성공</span></div>
+      <div><b id="failed">0</b><span>실패</span></div>
+      <div><b id="attachments">0</b><span>첨부</span></div>
+      <div><b id="chunks">0</b><span>RAG 청크</span></div>
+    </div>
+    <div class="current">현재: <span id="current">대기</span></div>
+    <div class="downloads" id="downloads"></div>
+  </section>
+
+  <section class="card">
+    <h2>5. 실시간 로그</h2>
+    <pre id="logs">아직 실행하지 않았다.</pre>
+  </section>
+
+  <section class="card">
+    <h2>6. 수집 결과</h2>
+    <div class="tableWrap"><table id="resultTable"><thead><tr>
+      <th>상태</th><th>페이지</th><th>제목</th><th>발간부서</th><th>발간일</th><th>카테고리</th><th>첨부</th><th>원문문자</th><th>URL</th>
+    </tr></thead><tbody></tbody></table></div>
+  </section>
+</div>
+<script src="/static/app.js"></script>
+</body>
+</html>
