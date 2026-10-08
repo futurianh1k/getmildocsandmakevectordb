@@ -517,14 +517,61 @@ def _load_vlm(vlm_dir: Path, figure_id: str) -> dict | None:
         return None
 
 
-def _vlm_parts(fig: Figure, vlm: dict, max_len: int) -> tuple[list[str], dict]:
+SEPARATOR_ROW_RE = re.compile(r"^\|?\s*:?-{3,}")
+
+
+def clean_table_rows(markdown: str) -> list[str]:
+    """VLM Markdown 표 정리.
+    - 정렬용 공백 패딩 제거('| 74,524      |' → '| 74,524 |')
+    - 빈 행·반복 행 제거: VLM이 빈 행을 수백 번 반복하는 경우가 있다(조직도를 표로 옮길 때)
+    - 구분선('|---|')은 첫 번째만 남긴다"""
+    out: list[str] = []
+    seen_sep = False
+    for r in markdown.splitlines():
+        r = re.sub(r"-{3,}", "---", re.sub(r"\s*\|\s*", " | ", r.strip())).strip()
+        if not r:
+            continue
+        if SEPARATOR_ROW_RE.match(r):
+            if seen_sep:
+                continue
+            seen_sep = True
+        elif not re.sub(r"[|\s]", "", r):
+            continue  # 모든 칸이 빈 행
+        if out and out[-1] == r:
+            continue
+        out.append(r)
+    return out
+
+
+def _is_headerless(rows: list[str]) -> bool:
+    """첫 행이 머리행이 아니라 숫자 행이면(표가 조각으로 잘린 경우) True."""
+    if not rows:
+        return False
+    cells = [c.strip() for c in rows[0].strip("|").split("|") if c.strip()]
+    return bool(cells) and sum(bool(re.fullmatch(r"[\d,.△▲%\s-]+|동결", c)) for c in cells) >= len(cells) * 0.6
+
+
+def _vlm_parts(fig: Figure, vlm: dict, max_len: int, section_path: str = "") -> tuple[list[str], dict]:
     """VLM 설명 + Markdown 표 + 원본 PDF 글자로 도표 청크 텍스트를 만든다. 긴 표는 행 단위로 나눈다."""
-    title = fig.caption or vlm.get("title") or ""
-    head = "\n".join(x for x in (title, vlm.get("description", "").strip()) if x)
+    table = (vlm.get("table_markdown") or "").strip()
+    rows = clean_table_rows(table)
+    description = vlm.get("description", "").strip()
+    heading = section_path.split(" > ")[-1] if section_path else ""
+    if fig.caption:
+        title = fig.caption
+    elif fig.kind == "table" and heading:
+        # 캡션 없는 표는 VLM이 지은 제목이 틀리는 경우가 있다(병사 봉급 표 조각을 '국방비 동결 기준금액'으로).
+        # 표가 속한 문서 제목을 쓴다.
+        title = f"{heading} (표)"
+    else:
+        title = vlm.get("title") or ""
+    if fig.kind == "table" and not fig.caption and _is_headerless(rows):
+        description = ""  # 머리행 없는 조각은 VLM이 맥락 없이 지은 설명이라 믿기 어렵다
+    head = "\n".join(x for x in (title, description) if x)
     pdf_text = " / ".join(vlm.get("pdf_text") or fig.labels)
     pdf_line = f"(원본 글자) {pdf_text[:1200]}" if pdf_text else ""
-    table = (vlm.get("table_markdown") or "").strip()
-    rows = [r for r in table.splitlines() if r.strip()]
+    if vlm.get("visual_type") == "table" and vlm.get("coverage", 0) >= 0.95:
+        pdf_line = ""  # 표가 PDF 숫자를 모두 옮겼으면 원본 글자 줄은 중복이다
     if not rows:
         parts = ["\n".join(x for x in (head, pdf_line) if x)]
     else:
@@ -619,7 +666,7 @@ def build(runs_root: Path, out_dir: Path, title_filter: str = "", include_en: bo
                 vlm = _load_vlm(vlm_dir, fid) if vlm_dir else None
                 extra: dict[str, Any] = {}
                 if vlm:
-                    parts, extra = _vlm_parts(fig, vlm, max_len)
+                    parts, extra = _vlm_parts(fig, vlm, max_len, spath)
                     stats["vlm_applied"] = stats.get("vlm_applied", 0) + 1
                 else:
                     parts = [(fig.caption + "\n" + "\n".join(p)).strip() for p in _split_rows(fig.labels, max_len)]

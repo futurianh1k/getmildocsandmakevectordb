@@ -24,9 +24,11 @@ from models import DEFAULT_LLM_API_KEY, DEFAULT_LLM_ENDPOINT
 
 VLM_MODEL = "furiosa-ai/Qwen3-VL-32B-Instruct"
 DPI = 150
+TABLE_DPI = 200
 
 PROMPT = """너는 국방백서의 도표/표를 검색용 텍스트로 옮기는 도우미다.
 이미지는 문서 '{title}' {page}쪽의 {kind_ko}이다.
+문서 위치(장 > 절 > 항): {section}
 캡션: {caption}
 같은 영역에서 PDF로 추출한 글자(숫자·명칭은 이것이 정확하다. 이미지와 다르게 보이면 이 글자를 따른다):
 ---
@@ -161,13 +163,57 @@ def _parse_json(text: str) -> dict:
     return json.loads(m.group(0) if m else text)
 
 
+TABLE_PROMPT = """너는 국방백서의 표를 검색용 Markdown 표로 정확히 옮기는 도우미다.
+이미지는 문서 '{title}' {page}쪽의 표다. 캡션: {caption}
+문서 위치(장 > 절 > 항): {section} — 캡션이 없으면 이 위치를 보고 제목을 짓는다.
+같은 영역에서 PDF로 추출한 글자(셀 값은 이것이 정확하다. 이미지와 다르게 보이면 이 글자를 따른다):
+---
+{labels}
+---
+규칙:
+- 표 전체를 Markdown 표 하나로 옮긴다. 행을 생략하거나 '...'로 줄이지 않는다.
+- 머리행이 2단 이상이면 열 이름을 '상위열-하위열'로 합쳐 한 줄로 만든다. (예: '국방비 증가율(%)-본예산')
+- 병합된 셀(세로로 걸친 값)은 해당하는 모든 행에 같은 값을 채운다.
+- 셀 값은 PDF 글자 그대로 쓴다. 값을 계산하거나 추정하지 않는다. 빈 셀은 비운다.
+- 단위가 표 위나 머리행에 있으면 열 이름에 포함한다.
+아래 형식으로만 출력한다(다른 말 없이):
+TITLE: 표 제목(캡션이 없으면 내용으로 짓는다)
+DESCRIPTION: 무엇을 정리한 표인지 한국어 1~2문장
+TABLE:
+| ... |"""
+
+
+def _parse_table_output(text: str) -> dict:
+    """TITLE/DESCRIPTION/TABLE 구분자 형식. 긴 표를 JSON 문자열에 넣으면 잘리거나 이스케이프가 깨지기 쉬워서 쓴다."""
+    text = re.sub(r"^```(?:markdown)?|```$", "", text.strip(), flags=re.M)
+    title = re.search(r"^TITLE:\s*(.+)$", text, re.M)
+    desc = re.search(r"^DESCRIPTION:\s*(.+?)(?=^TABLE:|\Z)", text, re.M | re.S)
+    table = re.search(r"^TABLE:\s*\n?(.*)\Z", text, re.M | re.S)
+    rows = [r.strip() for r in (table.group(1) if table else "").splitlines() if r.strip().startswith("|")]
+    if not rows:
+        raise ValueError("표 출력에서 Markdown 표를 찾지 못함")
+    return {"visual_type": "table", "title": title.group(1).strip() if title else "",
+            "description": desc.group(1).strip() if desc else "", "table_markdown": "\n".join(rows), "keywords": []}
+
+
+def table_coverage(markdown: str, pdf_text: list[str]) -> float:
+    """PDF 글자 속 숫자 중 Markdown 표에 옮겨진 비율(행 누락 감지용)."""
+    src = [n.replace(",", "") for n in NUM_RE.findall(" ".join(pdf_text))]
+    if not src:
+        return 1.0
+    got = set(n.replace(",", "") for n in NUM_RE.findall(markdown))
+    return round(sum(1 for n in src if n in got) / len(src), 3)
+
+
 async def describe(client: httpx.AsyncClient, base: str, fig: dict, png: bytes, pdf_text: list[str]) -> dict:
-    kind_ko = "표" if fig["kind"] == "table" else "도표/그림"
-    labels = "\n".join(pdf_text)[:4000] or "(없음)"
-    prompt = PROMPT.format(title=fig["title"], page=fig["page"], kind_ko=kind_ko,
-                           caption=fig.get("caption") or "(없음)", labels=labels)
+    is_table = fig["kind"] == "table"
+    kind_ko = "표" if is_table else "도표/그림"
+    labels = "\n".join(pdf_text)[:8000 if is_table else 4000] or "(없음)"
+    fmt = dict(title=fig["title"], page=fig["page"], caption=fig.get("caption") or "(없음)", labels=labels,
+               section=fig.get("section_path") or "(알 수 없음)")
+    prompt = TABLE_PROMPT.format(**fmt) if is_table else PROMPT.format(kind_ko=kind_ko, **fmt)
     body = {
-        "model": VLM_MODEL, "max_tokens": 3000, "temperature": 0.1,
+        "model": VLM_MODEL, "max_tokens": 8000 if is_table else 3000, "temperature": 0.1,
         "messages": [{"role": "user", "content": [
             {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}},
             {"type": "text", "text": prompt},
@@ -179,7 +225,9 @@ async def describe(client: httpx.AsyncClient, base: str, fig: dict, png: bytes, 
             r = await client.post(f"{base}/chat/completions", json=body)
             r.raise_for_status()
             content = r.json()["choices"][0]["message"]["content"]
-            data = _parse_json(content)
+            data = _parse_table_output(content) if is_table else _parse_json(content)
+            if is_table:
+                data["coverage"] = table_coverage(data["table_markdown"], pdf_text)
             data["model"] = VLM_MODEL
             return data
         except (httpx.HTTPError, ValueError, KeyError) as e:
@@ -188,13 +236,18 @@ async def describe(client: httpx.AsyncClient, base: str, fig: dict, png: bytes, 
     raise RuntimeError(f"VLM 실패: {last_err!r}")
 
 
-async def run(dataset: Path, include_tables: bool, limit: int, concurrency: int, force: bool) -> dict:
+async def run(dataset: Path, include_tables: bool, limit: int, concurrency: int, force: bool,
+              kind: str = "", ids: list[str] | None = None) -> dict:
     figs = [json.loads(l) for l in (dataset / "figures.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     img_dir, vlm_dir = dataset / "figures", dataset / "vlm"
     img_dir.mkdir(parents=True, exist_ok=True)
     vlm_dir.mkdir(parents=True, exist_ok=True)
     docs: dict = {}
     targets = select(figs, include_tables, docs)
+    if kind:
+        targets = [(f, r) for f, r in targets if f["kind"] == kind]
+    if ids:
+        targets = [(f, r) for f, r in targets if f["figure_id"] in ids]
     todo = [(f, r) for f, r in targets if force or not (vlm_dir / f"{f['figure_id']}.json").exists()]
     if limit:
         todo = todo[:limit]
@@ -204,10 +257,12 @@ async def run(dataset: Path, include_tables: bool, limit: int, concurrency: int,
     stats = {"ok": 0, "failed": 0}
     t0 = time.time()
     headers = {"Authorization": f"Bearer {DEFAULT_LLM_API_KEY}"} if DEFAULT_LLM_API_KEY else {}
-    async with httpx.AsyncClient(timeout=240, headers=headers) as client:
+    # 긴 표는 생성에 수 분 걸릴 수 있다
+    async with httpx.AsyncClient(timeout=600, headers=headers) as client:
         async def one(f: dict, rect) -> None:
             page = docs[f["source_path"]][f["page"] - 1]
-            png = page.get_pixmap(dpi=DPI, clip=rect).tobytes("png")
+            # 표(특히 부록)는 글자가 작아 해상도를 높인다
+            png = page.get_pixmap(dpi=TABLE_DPI if f["kind"] == "table" else DPI, clip=rect).tobytes("png")
             img_path = img_dir / f"{f['figure_id']}.png"
             img_path.write_bytes(png)
             # 잘라낸 영역 안의 모든 PDF 글자: 빌더의 라벨(작은 글씨)보다 완전하다
@@ -240,8 +295,11 @@ def main() -> None:
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--concurrency", type=int, default=6)
     ap.add_argument("--force", action="store_true", help="캐시가 있어도 다시 처리")
+    ap.add_argument("--kind", choices=["figure", "table"], help="이 종류만 처리")
+    ap.add_argument("--ids", default="", help="이 figure_id만 처리(쉼표 구분, 시험용)")
     a = ap.parse_args()
-    print(json.dumps(asyncio.run(run(Path(a.dataset), a.tables, a.limit, a.concurrency, a.force)), ensure_ascii=False))
+    print(json.dumps(asyncio.run(run(Path(a.dataset), a.tables or a.kind == "table", a.limit, a.concurrency, a.force,
+                                     a.kind or "", [x for x in a.ids.split(",") if x])), ensure_ascii=False))
 
 
 if __name__ == "__main__":
