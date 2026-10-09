@@ -13,7 +13,7 @@
 | `eval/` | 245MB | 선택. 평가 질문(`eval/qa.jsonl`)과 결과. `qa.jsonl`은 복사 권장 |
 | `.env` | | **필수.** `LLM_API_KEY`. 키는 git에 없다(`.env.example` 참고) |
 
-`dataset/vlm/*.json` 안의 `image_path`는 이 PC의 절대 경로(`C:\Users\he1fu\...`)다. 경로가 바뀌면 답변 시 도표 이미지를 못 찾는다.
+`dataset/vlm/*.json` 안의 `image_path`는 이 PC의 절대 경로(`C:\Users\<사용자>\...`)다. 경로가 바뀌면 답변 시 도표 이미지를 못 찾는다.
 → 옮긴 뒤 아래 한 줄로 고치거나, 코드에서 `dataset/figures/<figure_id>.png`로 다시 계산하게 바꾼다(권장, 할 일 목록 참고).
 
 ```bash
