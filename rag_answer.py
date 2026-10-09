@@ -21,9 +21,14 @@ import httpx
 from rag_index import FuriosaClient, Retriever
 
 TEXT_MODEL = "furiosa-ai/EXAONE-4.0-32B-FP8"
+# 여러 판을 종합하는 추이 질문은 추론 모델이 대상·연도를 덜 혼동한다
+# (EXAONE은 "전차와 장갑차 6,900여 대"를 전차 수로 옮김, gpt-oss는 별도 수치 없음으로 처리. 생성 ~10초)
+TREND_MODEL = "furiosa-ai/gpt-oss-120b"
 VLM_MODEL = "furiosa-ai/Qwen3-VL-32B-Instruct"
 MAX_IMAGES = 2
 FIG_SCORE_MIN = 0.95
+# "어떻게 변해왔나", "추이", "역대" 같은 질문은 여러 판(연도)의 자료가 필요하다
+TREND_RE = re.compile(r"변해\s*왔|변화|추이|추세|역대|연도별|해마다|그동안|과거와|비교")
 NOT_FOUND = "제공된 자료에서 확인할 수 없습니다."
 TYPE_KO = {"text": "본문", "table": "표", "figure": "도표"}
 
@@ -32,6 +37,8 @@ SYSTEM_PROMPT = """너는 국방부 정책자료(국방백서 등)를 근거로 
 1. 아래 [근거]에 있는 내용만 사용한다. 근거에 없으면 번호 없이 "제공된 자료에서 확인할 수 없습니다."라고만 답하고 추측하지 않는다.
 2. 문장마다 근거 번호를 [1], [2]처럼 붙인다.
 3. 수치·날짜·고유명사는 근거에 적힌 그대로 쓴다. 표에 같은 항목의 값이 여러 열로 있으면(예: 본예산/추경예산) 열 이름과 함께 모두 제시한다.
+   수치가 가리키는 대상도 근거 그대로 쓴다. 예: 근거가 '전차와 장갑차 6,900여 대'면 '전차 6,900여 대'로 바꾸지 않는다.
+   질문한 대상의 수치가 어떤 연도 자료에 따로 없으면 그 연도는 빼거나 '해당 자료에 별도 수치 없음'이라고 쓴다.
 4. 근거끼리 내용이 다르면(예: 발간 연도가 다른 백서) 출처별로 나눠 제시한다.
 5. 도표 이미지가 함께 주어지면 직접 확인해 답한다.
    - 수치·명칭은 근거의 '(원본 글자)'가 가장 정확하다(PDF에서 그대로 뽑은 글자). 이미지의 작은 글씨보다 이것을 따른다.
@@ -85,7 +92,7 @@ class AnswerEngine:
     def close(self) -> None:
         self.retriever.close()
 
-    def _chat(self, model: str, messages: list[dict], max_tokens: int = 1200) -> str:
+    def _chat(self, model: str, messages: list[dict], max_tokens: int = 3000) -> str:  # 추론 모델은 추론 토큰도 쓴다
         r = httpx.post(f"{self.client.base}/chat/completions", headers=self.client.headers, timeout=180,
                        json={"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.0})
         r.raise_for_status()
@@ -94,7 +101,19 @@ class AnswerEngine:
 
     def answer(self, question: str, k: int = 6, year: int | None = None, use_vlm: bool = True) -> dict:
         t0 = time.time()
-        hits = self.retriever.search(question, k=k, year=year)
+        trend = year is None and bool(TREND_RE.search(question))
+        if trend:
+            # 같은 문서(판)에서 최대 2개씩만 골라 여러 연도의 근거가 들어오게 한다
+            pool = self.retriever.search(question, k=20, year=year, prefer_recent=False)
+            per_doc: dict[str, int] = {}
+            hits = []
+            for h in pool:
+                if per_doc.get(h.get("document_id"), 0) < 2:
+                    per_doc[h.get("document_id")] = per_doc.get(h.get("document_id"), 0) + 1
+                    hits.append(h)
+            hits = sorted(hits[: max(k, 8)], key=lambda h: (h.get("year") or 0))  # 연도순으로 제시
+        else:
+            hits = self.retriever.search(question, k=k, year=year)
         t_search = time.time() - t0
 
         sources = []
@@ -129,7 +148,7 @@ class AnswerEngine:
             content.append({"type": "text", "text": user_text})
             messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}]
         else:
-            model = TEXT_MODEL
+            model = TREND_MODEL if trend else TEXT_MODEL
             messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_text}]
 
         t1 = time.time()
@@ -140,7 +159,10 @@ class AnswerEngine:
         return {
             "question": question, "answer": text, "sources": sources, "cited": cited, "model": model,
             "used_images": [s["n"] for s in figs],
-            "unverified": unverified_numbers(text, [s["text"] for s in sources]) if text != NOT_FOUND else [],
+            # 연도 등은 문서 제목·장절 경로에만 있는 경우가 있어 함께 대조한다
+            "unverified": unverified_numbers(text, [f"{s['title']} {s['section_path']} {s['text']}" for s in sources])
+            if text != NOT_FOUND else [],
+            "trend": trend,
             "timing": {"search": round(t_search, 2), "generate": round(time.time() - t1, 2)},
         }
 

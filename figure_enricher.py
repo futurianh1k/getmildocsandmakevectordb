@@ -71,14 +71,34 @@ def has_visual(page, rect: pymupdf.Rect) -> bool:
     return bool(imgs) or len(draws) >= 5
 
 
-def select(figs: list[dict], include_tables: bool, docs: dict) -> list[tuple[dict, pymupdf.Rect]]:
+TABLE_NUMERIC_MIN = 0.35
+TABLE_COLS_MIN = 4
+
+
+def is_complex_table(fig: dict) -> bool:
+    """VLM으로 처리할 가치가 있는 표인지. 숫자 칸이 35% 이상이고 4열 이상인 표만 고른다.
+    2022 국방백서 155개 표에서 VLM이 다단 머리행을 풀어 준 21개 중 17개를 포착하면서
+    처리량(출력 길이)은 전체의 17%였다. 법령 개정 목록·연표 같은 글 위주 표는 PDF 글자로 충분하다."""
+    rows = fig.get("pdf_labels") or []
+    cells = [c.strip() for r in rows for c in r.split(" | ") if c.strip()]
+    if not cells:
+        return False
+    max_cols = max(r.count(" | ") + 1 for r in rows)
+    numeric = sum(bool(re.match(r"^[△▲]?\d[\d,.]*", c)) for c in cells) / len(cells)
+    return numeric >= TABLE_NUMERIC_MIN and max_cols >= TABLE_COLS_MIN
+
+
+def select(figs: list[dict], include_tables: bool, docs: dict,
+           all_tables: bool = False, captioned_only: bool = False) -> list[tuple[dict, pymupdf.Rect]]:
     out = []
     by_page: dict[tuple[str, int], list[dict]] = {}
     for f in figs:
         by_page.setdefault((f["source_path"], f["page"]), []).append(f)
     for f in figs:
-        if f["kind"] == "table" and not include_tables:
+        if f["kind"] == "table" and not (all_tables or (include_tables and is_complex_table(f))):
             continue
+        if f["kind"] == "figure" and captioned_only and not f.get("caption"):
+            continue  # 캡션 없는 사진·장식 그림은 검색 가치가 낮다
         doc = docs.setdefault(f["source_path"], pymupdf.open(f["source_path"]))
         page = doc[f["page"] - 1]
         others = [o for o in by_page[(f["source_path"], f["page"])] if o is not f]
@@ -237,13 +257,14 @@ async def describe(client: httpx.AsyncClient, base: str, fig: dict, png: bytes, 
 
 
 async def run(dataset: Path, include_tables: bool, limit: int, concurrency: int, force: bool,
-              kind: str = "", ids: list[str] | None = None) -> dict:
+              kind: str = "", ids: list[str] | None = None, all_tables: bool = False,
+              captioned_only: bool = False) -> dict:
     figs = [json.loads(l) for l in (dataset / "figures.jsonl").read_text(encoding="utf-8").splitlines() if l.strip()]
     img_dir, vlm_dir = dataset / "figures", dataset / "vlm"
     img_dir.mkdir(parents=True, exist_ok=True)
     vlm_dir.mkdir(parents=True, exist_ok=True)
     docs: dict = {}
-    targets = select(figs, include_tables, docs)
+    targets = select(figs, include_tables, docs, all_tables, captioned_only)
     if kind:
         targets = [(f, r) for f, r in targets if f["kind"] == kind]
     if ids:
@@ -291,7 +312,9 @@ async def run(dataset: Path, include_tables: bool, limit: int, concurrency: int,
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--dataset", default="dataset")
-    ap.add_argument("--tables", action="store_true", help="괘선 표도 VLM으로 처리(기본은 PDF 글자로 충분해 생략)")
+    ap.add_argument("--tables", action="store_true", help="복잡한 표(숫자 35%%+, 4열+)도 VLM으로 처리")
+    ap.add_argument("--all-tables", action="store_true", help="모든 표를 VLM으로 처리(느림)")
+    ap.add_argument("--captioned-figures", action="store_true", help="캡션 있는 도표만 처리")
     ap.add_argument("--limit", type=int, default=0)
     ap.add_argument("--concurrency", type=int, default=6)
     ap.add_argument("--force", action="store_true", help="캐시가 있어도 다시 처리")
@@ -299,7 +322,8 @@ def main() -> None:
     ap.add_argument("--ids", default="", help="이 figure_id만 처리(쉼표 구분, 시험용)")
     a = ap.parse_args()
     print(json.dumps(asyncio.run(run(Path(a.dataset), a.tables or a.kind == "table", a.limit, a.concurrency, a.force,
-                                     a.kind or "", [x for x in a.ids.split(",") if x])), ensure_ascii=False))
+                                     a.kind or "", [x for x in a.ids.split(",") if x], a.all_tables,
+                                     a.captioned_figures)), ensure_ascii=False))
 
 
 if __name__ == "__main__":
