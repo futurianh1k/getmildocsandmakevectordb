@@ -23,6 +23,8 @@ from typing import Any, Iterable
 
 import pymupdf
 
+from storage import resolve_job_path
+
 # ---------------------------------------------------------------------------
 # 1. 문서 선별
 # ---------------------------------------------------------------------------
@@ -46,9 +48,14 @@ def _lang(name: str) -> str:
 
 
 def load_documents(runs_root: Path) -> list[dict]:
-    """모든 작업 폴더의 documents.jsonl에서 문서를 모으고 source_url 기준으로 최신 1건만 남긴다."""
+    """모든 작업 폴더의 documents.jsonl에서 문서를 모으고 source_url 기준으로 최신 1건만 남긴다.
+
+    local_path/converted_pdf_path는 작업 폴더(jsonl.parent) 기준 상대경로로 저장돼 있다
+    (이전 버전은 절대경로, Windows 경로도 포함). resolve_job_path로 현재 머신 기준 절대경로로
+    바꿔서 돌려주므로, 이 함수가 돌려준 attachments의 경로는 그대로 열어 쓸 수 있다."""
     docs: dict[str, dict] = {}
     for jsonl in sorted(runs_root.glob("*/documents.jsonl")):
+        job_dir = jsonl.parent
         for line in jsonl.read_text(encoding="utf-8", errors="ignore").splitlines():
             try:
                 d = json.loads(line)
@@ -56,11 +63,20 @@ def load_documents(runs_root: Path) -> list[dict]:
                 continue
             if d.get("status") not in {"OK", "PARTIAL"}:
                 continue
-            atts = [a for a in d.get("attachments") or [] if Path(a.get("local_path", "")).exists()]
+            atts = []
+            for a in d.get("attachments") or []:
+                local = resolve_job_path(job_dir, a.get("local_path", ""))
+                if not local.exists():
+                    continue
+                a = {**a, "local_path": str(local)}
+                conv = a.get("converted_pdf_path")
+                conv_resolved = resolve_job_path(job_dir, conv) if conv else None
+                a["converted_pdf_path"] = str(conv_resolved) if conv_resolved and conv_resolved.exists() else ""
+                atts.append(a)
             if not atts:
                 continue
             d["attachments"] = atts
-            d["run_id"] = jsonl.parent.name
+            d["run_id"] = job_dir.name
             docs[d["source_url"]] = d  # 정렬된 순서이므로 나중 작업이 덮어쓴다
     return list(docs.values())
 
@@ -528,7 +544,7 @@ def _bbox(lines: list[Line]) -> list[float]:
 @dataclass
 class Section:
     path: list[str]
-    units: list[tuple[str, int]] = field(default_factory=list)  # (문장/소제목, 페이지)
+    units: list[tuple[str, int, int]] = field(default_factory=list)  # (문장/소제목, 시작쪽, 끝쪽)
 
 
 def build_sections(an: PdfAnalyzer, page_path: dict[int, str] | None = None) -> list[Section]:
@@ -544,7 +560,7 @@ def build_sections(an: PdfAnalyzer, page_path: dict[int, str] | None = None) -> 
             level = an.heading_level(b)
             if level == 4:
                 pending_chapter = False
-                cur.units.append((f"■ {b['text']}", b["page"]))
+                cur.units.append((f"■ {b['text']}", b["page"], b.get("page_end", b["page"])))
                 continue
             if pending_chapter and level == 2 and not CHAPTER_RE.match(b["text"]):
                 stack[0] = f"{stack[0]} {b['text']}"  # 장 번호 뒤의 장 제목
@@ -566,11 +582,11 @@ def build_sections(an: PdfAnalyzer, page_path: dict[int, str] | None = None) -> 
         if not text:
             continue
         if b["type"] == "footnote":
-            cur.units.append((f"[주] {text}", b["page"]))
+            cur.units.append((f"[주] {text}", b["page"], b.get("page_end", b["page"])))
             continue
         for sent in SENT_END_RE.split(text):
             if sent.strip():
-                cur.units.append((sent.strip(), b["page"]))
+                cur.units.append((sent.strip(), b["page"], b.get("page_end", b["page"])))
     if cur.units:
         sections.append(cur)
     return sections
@@ -578,26 +594,28 @@ def build_sections(an: PdfAnalyzer, page_path: dict[int, str] | None = None) -> 
 
 def chunk_section(sec: Section, target: int, max_len: int, min_len: int) -> list[dict]:
     chunks: list[dict] = []
-    buf: list[tuple[str, int]] = []
+    buf: list[tuple[str, int, int]] = []
 
     def flush():
         if buf:
-            chunks.append({"text": " ".join(t for t, _ in buf), "page_start": min(p for _, p in buf),
-                           "page_end": max(p for _, p in buf)})
+            chunks.append({"text": " ".join(t for t, _, _ in buf), "page_start": min(p for _, p, _ in buf),
+                           "page_end": max(end for _, _, end in buf)})
 
     # 문장 경계가 없는 아주 긴 단위(OCR 목록·지도 글자 등)는 공백 기준으로 max_len 이하로 자른다
-    units: list[tuple[str, int]] = []
-    for text, page in sec.units:
+    units: list[tuple[str, int, int]] = []
+    for unit in sec.units:
+        text, page = unit[:2]
+        page_end = unit[2] if len(unit) > 2 else page  # 기존 평가 코드의 2-tuple도 허용
         while len(text) > max_len:
             cut = text.rfind(" ", 0, max_len)
             cut = cut if cut > max_len // 2 else max_len
-            units.append((text[:cut].strip(), page))
+            units.append((text[:cut].strip(), page, page_end))
             text = text[cut:].strip()
         if text:
-            units.append((text, page))
+            units.append((text, page, page_end))
 
     size = 0
-    for text, page in units:
+    for text, page, page_end in units:
         if text.startswith("■ ") and size >= target * 0.6:
             flush()  # 충분히 모였으면 소제목에서 끊는다
             buf, size = [], 0
@@ -606,7 +624,7 @@ def chunk_section(sec: Section, target: int, max_len: int, min_len: int) -> list
             # 겹침: 앞 청크의 마지막 문장(소제목/주석 제외, 200자 이하)
             tail = buf[-1] if buf and not buf[-1][0].startswith(("■ ", "[주]")) and len(buf[-1][0]) <= 200 else None
             buf, size = ([tail] if tail else []), (len(tail[0]) if tail else 0)
-        buf.append((text, page))
+        buf.append((text, page, page_end))
         size += len(text) + 1
         if size >= target and text.endswith(("다.", ".", "다", "음.", "함.")):
             flush()
@@ -746,12 +764,12 @@ def build(runs_root: Path, out_dir: Path, title_filter: str = "", include_en: bo
         docs = [d for d in docs if title_filter in d.get("title", "")]
     chunks: list[dict] = []
     figures: list[dict] = []
-    seen_text: set[str] = set()
     stats: dict[str, Any] = {"documents": len(docs), "files": [], "dropped_duplicates": 0}
     for d in docs:
         year_m = YEAR_RE.search(d.get("title", "")) or YEAR_RE.search(d.get("publication_date", ""))
         year = int(year_m.group(1)) if year_m else None
         doc_id = hashlib.sha1(d["source_url"].encode("utf-8")).hexdigest()[:16]
+        seen_text: set[str] = set()  # 동일 구절도 다른 발간판의 연도·출처를 보존한다
         base = {
             "document_id": doc_id, "title": d.get("title", ""), "category": d.get("category", ""),
             "department": d.get("department", ""), "publication_date": d.get("publication_date", ""),
@@ -764,7 +782,7 @@ def build(runs_root: Path, out_dir: Path, title_filter: str = "", include_en: bo
             n_before = len(chunks)
             meta = {**base, "source_file": f["name"], "source_path": str(f["path"]), "lang": f["lang"], "edition": f["edition"]}
             if is_ocr:
-                meta["ocr"] = True  # 스캔 문서를 VLM으로 OCR한 텍스트(오독 가능)
+                meta["ocr"] = True  # 스캔 문서의 OCR 텍스트(VLM/일반 OCR 모두 오독 가능)
             page_path: dict[int, str] = {}
             sections = build_sections(an, page_path)
 
@@ -809,6 +827,9 @@ def build(runs_root: Path, out_dir: Path, title_filter: str = "", include_en: bo
                 extra: dict[str, Any] = {}
                 if vlm:
                     parts, extra = _vlm_parts(fig, vlm, max_len, spath)
+                    current_image = Path(vlm_dir).parent / "figures" / f"{fid}.png"
+                    if current_image.exists():
+                        extra["image_path"] = str(current_image.resolve())
                     stats["vlm_applied"] = stats.get("vlm_applied", 0) + 1
                 else:
                     parts = [(fig.caption + "\n" + "\n".join(p)).strip() for p in _split_rows(fig.labels, max_len)]
@@ -821,6 +842,8 @@ def build(runs_root: Path, out_dir: Path, title_filter: str = "", include_en: bo
                     })
             stats["files"].append({"title": d.get("title", ""), "file": f["name"], "lang": f["lang"], "edition": f["edition"],
                                    "pages": len(an.doc), "body_size": an.body_size, "chunks": len(chunks) - n_before})
+            an.doc.close()
+            print(f"  데이터셋: {d.get('title', '')} / {f['name']} -> {len(chunks) - n_before} chunks", flush=True)
     _write_jsonl(out_dir / "chunks.jsonl", chunks)
     _write_jsonl(out_dir / "figures.jsonl", figures)
     lens = [len(c["text"]) for c in chunks if c["content_type"] == "text"]
@@ -852,9 +875,11 @@ def main() -> None:
     ap.add_argument("--max-len", type=int, default=1000)
     ap.add_argument("--min-len", type=int, default=150)
     ap.add_argument("--vlm-dir", default="auto", help="VLM 결과 폴더 (기본: <out>/vlm, 'none'이면 사용 안 함)")
+    ap.add_argument("--ocr-dir", type=Path, help="페이지별 OCR 캐시 폴더 (기본: <out>/ocr)")
     a = ap.parse_args()
     vlm_dir = None if a.vlm_dir == "none" else (a.vlm_dir if a.vlm_dir == "auto" else Path(a.vlm_dir))
-    stats = build(Path(a.runs), Path(a.out), a.title, a.include_en, a.target, a.max_len, a.min_len, vlm_dir)
+    stats = build(Path(a.runs), Path(a.out), a.title, a.include_en, a.target, a.max_len, a.min_len, vlm_dir,
+                  ocr_dir=a.ocr_dir)
     print(json.dumps({k: v for k, v in stats.items() if k != "files"}, ensure_ascii=False, indent=2))
     for f in stats["files"]:
         print(f"  {f['title']} / {f['file']} [{f['lang']} {f['edition']}] p{f['pages']} body={f['body_size']} -> {f['chunks']} chunks")

@@ -1,6 +1,40 @@
 # 구조와 설계
 
-## 데이터 흐름
+2026-10-11 현재 운영 상태·실측은 [통합 작업 내역](work-log-20261011.md)에 있다.
+아래 기존 파이프라인은 유지하면서 장비별 모델 선택과 웹 버전 관리를 추가했다.
+
+## 현재 모델 선택과 웹 관리 구조
+
+```text
+hardware.py → CPU / RAM / 개별 GPU 상태
+    ↓
+model_control.py → API / 자동 / 온프레미스 정책, 역할별 모델·서버 선택
+    ├─ GPU 없음 → Furiosa 등 API
+    └─ 2×4090 → GPU 0: Ollama 14B LLM + 4B 임베딩
+                 GPU 1: Ollama 8B Instruct VLM / OCR
+    ↓
+ai_transport.py → OpenAI 호환 API / Ollama native 요청·GPU 로딩 검사
+    ↓
+model_api.py → 연결 검사 / 모델 다운로드 / OCR / 색인 작업 API
+    ├─ data/model-jobs/ → 작업 입력·상태·시각·로그·메모·성능
+    └─ version_store.py → 모델·데이터셋별 VectorDB 버전·사용 버전 선택
+           ├─ data/dataset-versions/<sha256>/ → 고정 청크·통계·도표 manifest
+           ├─ vectordb/version-<id>/ → 별도 Qdrant + BM25
+           └─ data/vectordb-registry.json → 버전 목록·모델별 선택 상태
+```
+
+`app.py`와 `static/`은 질의응답·문서 수집·장비/모델·OCR 실험·VectorDB 관리의
+5개 탭을 제공한다. 수집 API의 연도 필터는 발간일을 우선하며 웹 기본값은 최근 5개년이다.
+수집 기록은 작업 폴더의 `job_status.json`과 `data/crawl-jobs/`에서 복원한다.
+OCR 원문 API는 등록된 PDF ID로 원본·페이지 이미지를 반환한다.
+
+새 웹 색인은 별도 프로세스와 새 DB 경로를 사용한다. 데이터셋 SHA256을 확인해 스냅샷을 만들고,
+완료 후 사용자가 호환되는 버전을 선택해야 질의응답에 반영한다.
+검색은 현재 선택한 임베딩 구성과 일치하는 DB를 사용한다.
+스냅샷이 참조하는 원본 PDF·도표 이미지 경로는 따로 보존한다.
+자세한 API·저장·복원 동작은 [웹 이력과 버전 관리](ui-history-and-versions.md)를 따른다.
+
+## 기존 파이프라인 데이터 흐름 (초기 API 구성)
 
 ```
 국방부 정책자료집 웹사이트
@@ -39,12 +73,23 @@ app.py  /api/ask, /api/figures/<id>, /api/rag/status  →  static/ (질의응답
 | `rag_index.py` | 임베딩·색인 생성(바뀐 청크만 재계산), `Retriever`(하이브리드 검색 + 리랭킹) |
 | `rag_answer.py` | `AnswerEngine`: 근거 구성, 모델 선택, 답변 생성, 근거에 없는 수치 표시 |
 | `rag_eval.py` | 질문 세트 생성, 설정별 recall@k/MRR 비교 |
-| `app.py`, `static/` | 웹 UI(문서 수집 탭, 질의응답 탭)와 API |
+| `hardware.py` | CPU·RAM·디스크·NVIDIA GPU 상태와 로컬 AI 사용 가능 여부 |
+| `model_control.py`, `ai_transport.py` | 역할별 모델 정책·선택 저장, API/Ollama 요청과 GPU offload 검사 |
+| `model_api.py` | 모델·OCR·색인 작업 API와 지속 작업 기록, OCR 원문 제공 |
+| `version_store.py` | 데이터셋 catalog·스냅샷, DB 버전 registry·선택·호환성 검사 |
+| `performance.py` | 단계 경과 시간·프로세스 CPU/RSS와 요청 usage 기록 |
+| `ocr_local.py` | Paddle GPU / Tesseract CPU의 고정 페이지 비교와 결과 캐시 |
+| `serve_models.py` | GPU별 Ollama 실행과 vLLM 실행 계획 |
+| `build_vectordb.py` | 데이터셋·색인 생성, 검증과 성능 기록 CLI |
+| `app.py`, `static/` | 5개 탭의 웹 UI, 수집 기록·질의응답 API |
 | `models.py` | 설정 기본값, `.env`의 `LLM_API_KEY` 읽기 |
 
 생성물 폴더(`data/`, `dataset/`, `vectordb/`, `eval/`)와 `.env`는 git에 올리지 않는다.
 
-## 사용 모델 (Furiosa 엔드포인트, OpenAI 호환 API)
+## API 구성의 사용 모델 (Furiosa 엔드포인트, OpenAI 호환 API)
+
+현재 로컬 기본 구성은 Qwen3-14B / Qwen3-VL-8B-Instruct / Qwen3-Embedding-4B다.
+아래는 API 구성의 모델 목록이며 웹 선택이 각 역할에 우선 적용된다.
 
 | 역할 | 모델 | 비고 |
 |---|---|---|
@@ -83,7 +128,9 @@ app.py  /api/ask, /api/figures/<id>, /api/rag/status  →  static/ (질의응답
 - 벡터 40 + BM25 40 → RRF 결합 → 상위 20개 리랭킹. 리랭커가 R@1을 0.747 → 0.873으로 가장 크게 올렸다.
 - **판(연도) 필터**는 "2020년 국방백서"처럼 판을 지정할 때만 적용한다. "1999년 국방비"의 1999는 내용 연도라 필터하지 않는다.
 - 연도 지정이 없으면 같은 점수대에서 최신판 우선(연도 차이 × 0.03 감점).
-- Qdrant 로컬 모드는 한 프로세스만 폴더를 열 수 있다. 웹 서버 실행 중에는 `rag_index.py`를 함께 실행할 수 없다.
+- Qdrant 로컬 모드는 한 프로세스만 같은 DB 폴더를 열 수 있다.
+  CLI로 사용 중인 DB를 갱신하려면 웹 서버를 먼저 중지한다.
+  웹의 새 버전 생성은 별도 폴더에 색인하므로 현재 사용 DB를 보존한다.
 
 ### 답변 (`rag_answer.py`)
 - 근거 1위가 도표이거나 상위 3개 안에 리랭커 0.95 이상 도표가 있으면 **Qwen3-VL이 원본 도표 이미지를 다시 보고** 답한다(미리 만든 설명의 관계 오류 보정). 무관한 도표도 0.8대 점수를 받아 0.95 기준을 둔다.

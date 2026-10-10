@@ -22,6 +22,11 @@
     };
   });
 
+  const initialTab = new URLSearchParams(location.search).get('tab');
+  if (['ask', 'crawl', 'models', 'ocr', 'vector'].includes(initialTab)) {
+    document.querySelector(`[data-tab="${initialTab}"]`).click();
+  }
+
   // 예시 질문
   for (const q of EXAMPLES) {
     const b = document.createElement('button');
@@ -36,16 +41,19 @@
       const r = await fetch('/api/rag/status');
       const s = await r.json();
       if (!s.index_ready) {
-        $('ragStatus').textContent = '검색 색인이 없다. dataset_builder.py → rag_index.py build 를 먼저 실행한다.';
+        $('ragStatus').textContent = '선택한 임베딩의 검색 색인이 없습니다. 장비·모델 탭에서 벡터DB를 생성하세요.';
         $('ragStatus').className = 'hint error';
         return;
       }
       $('ragStatus').textContent = `색인: ${s.documents.join(', ') || '-'} · 청크 ${s.chunks.toLocaleString()}개 (도표·표 ${s.figure_chunks.toLocaleString()}개)`;
+      const currentYear = $('askYear').value;
+      $('askYear').replaceChildren(new Option('전체 (최신판 우선)', ''));
       for (const y of s.years) {
         const o = document.createElement('option');
         o.value = y; o.textContent = `${y}년판`;
         $('askYear').appendChild(o);
       }
+      $('askYear').value = currentYear;
     } catch (e) {
       $('ragStatus').textContent = '색인 상태를 불러오지 못했다.';
     }
@@ -200,4 +208,5 @@
     if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) { e.preventDefault(); ask(); }
   });
   loadStatus();
+  window.reloadRagStatus = loadStatus;
 })();

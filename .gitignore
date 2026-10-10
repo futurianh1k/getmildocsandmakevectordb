@@ -15,6 +15,8 @@ __pycache__/
 *.py[cod]
 .pytest_cache/
 .venv/
+.venv-ocr/
+.venv-models/
 venv/
 
 # IDE / OS

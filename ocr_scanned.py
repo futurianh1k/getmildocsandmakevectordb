@@ -6,6 +6,9 @@
 - dataset_builder.py가 다음 빌드 때 이 Markdown으로 장·절·항 구조와 표 청크를 만든다.
 
 사용: python ocr_scanned.py [--concurrency 8] [--files 1967] [--limit 20]
+로컬 GPU: --endpoint http://127.0.0.1:8100/v1 --endpoint http://127.0.0.1:8101/v1
+           --model Qwen/Qwen3-VL-8B-Instruct --concurrency 2
+환경변수: OCR_ENDPOINTS(쉼표 구분), OCR_MODEL, OCR_API_KEY. RAG의 LLM 설정과 별개다.
 """
 from __future__ import annotations
 
@@ -13,9 +16,12 @@ import argparse
 import asyncio
 import base64
 import json
+import os
 import re
 import time
+from contextlib import AsyncExitStack
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import httpx
 import pymupdf
@@ -69,26 +75,34 @@ def find_targets(runs: Path, name_filter: str = "") -> list[dict]:
         for f in select_files(d, include_en=False):
             if name_filter and name_filter not in f["name"]:
                 continue
-            doc = pymupdf.open(f["path"])
-            if is_scanned_file(doc):
-                out.append({"title": d.get("title", ""), "name": f["name"], "path": str(f["path"]),
-                            "key": ocr_key(f), "pages": scanned_pages(doc), "n_pages": len(doc)})
+            with pymupdf.open(f["path"]) as doc:
+                if is_scanned_file(doc):
+                    out.append({"title": d.get("title", ""), "name": f["name"], "path": str(f["path"]),
+                                "key": ocr_key(f), "pages": scanned_pages(doc), "n_pages": len(doc)})
     return out
 
 
-async def ocr_page(client: httpx.AsyncClient, path: str, pno: int) -> tuple[str, int]:
-    png = pymupdf.open(path)[pno - 1].get_pixmap(dpi=DPI).tobytes("png")
-    body = {"model": VLM_MODEL, "max_tokens": 6000, "temperature": 0,
+async def ocr_page(client: httpx.AsyncClient, path: str, pno: int, *,
+                   endpoint: str = DEFAULT_LLM_ENDPOINT, model: str = VLM_MODEL,
+                   dpi: int = DPI, max_tokens: int = 6000) -> tuple[str, int]:
+    with pymupdf.open(path) as doc:
+        png = doc[pno - 1].get_pixmap(dpi=dpi).tobytes("png")
+    body = {"model": model, "max_tokens": max_tokens, "temperature": 0,
             "messages": [{"role": "user", "content": [
                 {"type": "image_url", "image_url": {"url": "data:image/png;base64," + base64.b64encode(png).decode()}},
                 {"type": "text", "text": PROMPT}]}]}
     last = None
     for attempt in range(3):
         try:
-            r = await client.post(f"{DEFAULT_LLM_ENDPOINT.rstrip('/')}/chat/completions", json=body)
+            r = await client.post(f"{endpoint.rstrip('/')}/chat/completions", json=body)
             r.raise_for_status()
-            text = (r.json()["choices"][0]["message"].get("content") or "").strip()
+            choice = r.json()["choices"][0]
+            if choice.get("finish_reason") == "length":
+                raise RuntimeError("OCR 출력이 잘렸다. --max-tokens와 서버의 context 길이를 늘려 다시 실행한다.")
+            text = (choice["message"].get("content") or "").strip()
             text = re.sub(r"^```(?:markdown)?\s*|\s*```$", "", text)
+            if not text.strip():
+                raise ValueError("OCR 응답이 비어 있다.")
             return fix_kana(text)
         except (httpx.HTTPError, KeyError, ValueError) as e:
             last = e
@@ -96,42 +110,86 @@ async def ocr_page(client: httpx.AsyncClient, path: str, pno: int) -> tuple[str,
     raise RuntimeError(f"OCR 실패: {last!r}")
 
 
-async def run(runs: Path, concurrency: int, name_filter: str, limit: int) -> dict:
+def _endpoints(explicit: list[str] | None) -> list[str]:
+    values = explicit if explicit is not None else (os.getenv("OCR_ENDPOINTS") or DEFAULT_LLM_ENDPOINT).split(",")
+    endpoints = list(dict.fromkeys(value.strip().rstrip("/") for value in values if value.strip()))
+    if not endpoints or any(urlsplit(ep).scheme not in {"http", "https"} or not urlsplit(ep).netloc for ep in endpoints):
+        raise ValueError("OCR endpoint는 http(s) URL이어야 한다.")
+    return endpoints
+
+
+def _headers(endpoint: str, api_key: str | None) -> dict[str, str]:
+    # OCR 키를 지정하지 않은 로컬 서버로 Furiosa 기본 키를 보내지 않는다.
+    if api_key is None:
+        api_key = os.getenv("OCR_API_KEY")
+    if api_key is None:
+        api_key = DEFAULT_LLM_API_KEY if endpoint == DEFAULT_LLM_ENDPOINT.rstrip("/") else ""
+    return {"Authorization": f"Bearer {api_key}"} if api_key else {}
+
+
+async def run(runs: Path, concurrency: int, name_filter: str, limit: int, *,
+              endpoints: list[str] | None = None, model: str | None = None,
+              ocr_dir: Path | None = None, dpi: int = DPI, max_tokens: int = 6000,
+              api_key: str | None = None) -> dict:
+    if concurrency < 1 or dpi < 1 or max_tokens < 1 or limit < 0:
+        raise ValueError("concurrency/dpi/max_tokens는 양수, limit는 0 이상이어야 한다.")
+    endpoints = _endpoints(endpoints)
+    model = model or os.getenv("OCR_MODEL") or VLM_MODEL
+    ocr_dir = ocr_dir if ocr_dir is not None else OCR_DIR
     targets = find_targets(runs, name_filter)
     jobs = []
     for t in targets:
-        out = OCR_DIR / t["key"]
+        out = ocr_dir / t["key"]
         out.mkdir(parents=True, exist_ok=True)
-        (out / "meta.json").write_text(json.dumps({k: v for k, v in t.items() if k != "pages"} |
-                                                  {"ocr_pages": t["pages"], "model": VLM_MODEL, "dpi": DPI},
-                                                  ensure_ascii=False, indent=2), encoding="utf-8")
+        # 재개할 때 이전 페이지들의 모델/DPI 기록을 덮어쓰지 않는다.
+        if not (out / "meta.json").exists():
+            (out / "meta.json").write_text(json.dumps({k: v for k, v in t.items() if k != "pages"} |
+                                                      {"ocr_pages": t["pages"], "model": model, "dpi": dpi},
+                                                      ensure_ascii=False, indent=2), encoding="utf-8")
         jobs += [(t, p) for p in t["pages"] if not (out / f"p{p:04d}.md").exists()]
     if limit:
         jobs = jobs[:limit]
     total_pages = sum(len(t["pages"]) for t in targets)
     print(f"스캔 파일 {len(targets)}개, OCR 대상 {total_pages}페이지, 이번 처리 {len(jobs)}페이지", flush=True)
+    print(f"OCR 모델: {model}, 서버 {len(endpoints)}개, 총 동시 처리 {concurrency}개", flush=True)
+    if concurrency < len(endpoints):
+        print("  주의: 모든 서버를 쓰려면 --concurrency를 서버 수 이상으로 설정한다.", flush=True)
 
-    sem = asyncio.Semaphore(concurrency)
     stats = {"ok": 0, "failed": 0, "kana_fixed": 0, "kana_left_pages": 0}
     t0 = time.time()
-    async with httpx.AsyncClient(timeout=600, headers={"Authorization": f"Bearer {DEFAULT_LLM_API_KEY}"}) as client:
-        async def one(t: dict, pno: int) -> None:
-            async with sem:
+    # 한 프로세스가 공유 목록에서 페이지를 배분한다. 두 OCR 프로세스가 같은 캐시를
+    # 동시에 훑어 중복 처리하는 일을 피하고, 빠른 서버가 다음 페이지를 바로 가져간다.
+    pending = iter(jobs)
+    async with AsyncExitStack() as stack:
+        clients = [await stack.enter_async_context(httpx.AsyncClient(timeout=600, headers=_headers(ep, api_key)))
+                   for ep in endpoints]
+
+        async def worker(client: httpx.AsyncClient, endpoint: str) -> None:
+            for t, pno in pending:
                 try:
-                    text, fixed = await ocr_page(client, t["path"], pno)
-                    (OCR_DIR / t["key"] / f"p{pno:04d}.md").write_text(text, encoding="utf-8")
+                    text, fixed = await ocr_page(client, t["path"], pno, endpoint=endpoint,
+                                                 model=model, dpi=dpi, max_tokens=max_tokens)
+                    out = ocr_dir / t["key"]
+                    (out / f"p{pno:04d}.json").write_text(json.dumps(
+                        {"model": model, "endpoint": endpoint, "dpi": dpi, "max_tokens": max_tokens},
+                        ensure_ascii=False, indent=2), encoding="utf-8")
+                    # 중단으로 반만 쓰인 Markdown을 완료된 페이지로 재사용하지 않는다.
+                    tmp = out / f"p{pno:04d}.md.tmp"
+                    tmp.write_text(text, encoding="utf-8")
+                    tmp.replace(out / f"p{pno:04d}.md")
                     stats["ok"] += 1
                     stats["kana_fixed"] += fixed
                     stats["kana_left_pages"] += bool(KANA_ANY_RE.search(text))
                 except Exception as e:
                     stats["failed"] += 1
                     print(f"  실패 {t['name']} p.{pno}: {e}", flush=True)
-            done = stats["ok"] + stats["failed"]
-            if done % 25 == 0 or done == len(jobs):
-                el = time.time() - t0
-                eta = el / done * (len(jobs) - done) if done else 0
-                print(f"  {done}/{len(jobs)} ({el / 60:.0f}분 경과, 남은 예상 {eta / 3600:.1f}시간)", flush=True)
-        await asyncio.gather(*(one(t, p) for t, p in jobs))
+                done = stats["ok"] + stats["failed"]
+                if done % 25 == 0 or done == len(jobs):
+                    el = time.time() - t0
+                    eta = el / done * (len(jobs) - done) if done else 0
+                    print(f"  {done}/{len(jobs)} ({el / 60:.0f}분 경과, 남은 예상 {eta / 3600:.1f}시간)", flush=True)
+        await asyncio.gather(*(worker(clients[i % len(clients)], endpoints[i % len(endpoints)])
+                               for i in range(min(concurrency, len(jobs)))))
     stats["seconds"] = round(time.time() - t0, 1)
     return stats
 
@@ -142,8 +200,15 @@ def main() -> None:
     ap.add_argument("--concurrency", type=int, default=8)
     ap.add_argument("--files", default="", help="파일명에 이 문자열이 있는 것만")
     ap.add_argument("--limit", type=int, default=0, help="이번에 처리할 최대 페이지 수(시험용)")
+    ap.add_argument("--endpoint", action="append", help="OpenAI 호환 base URL. GPU 서버마다 반복 지정")
+    ap.add_argument("--model", help="OCR 모델 ID (기본: OCR_MODEL 환경변수 또는 기존 Furiosa 모델)")
+    ap.add_argument("--out", type=Path, default=OCR_DIR, help="OCR 캐시 폴더. 품질 비교는 별도 폴더 사용")
+    ap.add_argument("--dpi", type=int, default=DPI, help="PDF 렌더링 DPI (기본: 150)")
+    ap.add_argument("--max-tokens", type=int, default=6000, help="페이지당 최대 출력 토큰")
     a = ap.parse_args()
-    print(json.dumps(asyncio.run(run(Path(a.runs), a.concurrency, a.files, a.limit)), ensure_ascii=False))
+    print(json.dumps(asyncio.run(run(Path(a.runs), a.concurrency, a.files, a.limit,
+                                    endpoints=a.endpoint, model=a.model, ocr_dir=a.out,
+                                    dpi=a.dpi, max_tokens=a.max_tokens)), ensure_ascii=False))
 
 
 if __name__ == "__main__":

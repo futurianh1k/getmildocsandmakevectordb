@@ -15,7 +15,7 @@ from typing import Any
 from fastapi import FastAPI, HTTPException
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from crawler import run_crawl
 from llm import test_llm
@@ -29,12 +29,16 @@ csv.field_size_limit(2**31 - 1)
 
 app = FastAPI(title="MND Policy Archive Builder", version="1.0.0")
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
+from model_api import router as model_router
+app.include_router(model_router)
 
 
 class StartRequest(BaseModel):
     start_url: str = "https://www.mnd.go.kr/mnd/173/subview.do"
     output_root: str = str(DEFAULT_RUN_ROOT)
     category: str = "전체"
+    year_start: int | None = Field(None, ge=1900, le=2100)
+    year_end: int | None = Field(None, ge=1900, le=2100)
     headless: bool = True
     overwrite: bool = False
     max_pages: int = Field(0, ge=0, le=10000)
@@ -49,6 +53,13 @@ class StartRequest(BaseModel):
     llm_endpoint: str = DEFAULT_LLM_ENDPOINT
     llm_api_key: str = ""
     llm_model: str = DEFAULT_LLM_MODEL
+    use_selected_model: bool = True
+
+    @model_validator(mode="after")
+    def validate_year_range(self):
+        if (self.year_start is None) != (self.year_end is None) or (self.year_start is not None and self.year_start > self.year_end):
+            raise ValueError("시작·종료 연도를 함께 지정하고 시작 연도를 종료 연도 이하로 설정하세요.")
+        return self
 
 
 class LLMTestRequest(BaseModel):
@@ -70,6 +81,9 @@ class Job:
         self.stop_event = asyncio.Event()
         self.task: asyncio.Task | None = None
         self.error = ""
+        self.name = ""
+        self.notes = ""
+        self.started_at = ""
 
     def public(self) -> dict[str, Any]:
         return {
@@ -82,6 +96,7 @@ class Job:
             "progress": self.progress,
             "logs": self.logs[-250:],
             "error": self.error,
+            "name": self.name, "notes": self.notes, "started_at": self.started_at,
             "artifacts": self.artifacts(),
         }
 
@@ -91,14 +106,75 @@ class Job:
             "documents_jsonl": (self.job_dir / "documents.jsonl").exists(),
             "rag_chunks_jsonl": (self.job_dir / "rag_chunks.jsonl").exists(),
             "run_log": (self.job_dir / "run.log").exists(),
+            "performance_json": (self.job_dir / "performance.json").exists(),
+            "filtered_documents_jsonl": (self.job_dir / "filtered_documents.jsonl").exists(),
         }
 
 
 JOBS: dict[str, Job] = {}
 
 
+def persist_crawl(job):
+    from performance import write_json
+    write_json(job.job_dir / "job_status.json", job.public())
+    write_json(BASE_DIR / "data/crawl-jobs" / f"{job.job_id}.json", {"job_dir": str(job.job_dir)})
+
+
+@app.on_event("startup")
+async def restore_finished_crawls():
+    # 완료 작업은 서버 재시작 뒤에도 웹 결과와 다운로드 링크를 복구한다.
+    from dataclasses import fields
+    allowed = {f.name for f in fields(CrawlConfig)}
+    paths = set((BASE_DIR / "data").glob("runs*/*/job_config.json"))
+    paths.update((BASE_DIR / "data").glob("runs*/*/job_status.json"))
+    for pointer in (BASE_DIR / "data/crawl-jobs").glob("*.json"):
+        try:
+            paths.add(Path(json.loads(pointer.read_text())["job_dir"]) / "job_status.json")
+        except (OSError, ValueError, KeyError):
+            continue
+    folders = sorted({p.parent for p in paths if p.exists()}, key=lambda p: p.stat().st_mtime)
+    for folder in folders:
+        try:
+            path = folder / "job_status.json"
+            if path.exists():
+                saved = json.loads(path.read_text())
+            else:
+                # Legacy runs have no terminal state: do not pretend a crawl completed.
+                saved = {"job_id": folder.name, "status": "IMPORTED", "config": json.loads((folder / "job_config.json").read_text()),
+                         "created_at": "", "finished_at": "", "logs": [], "error": "", "progress": {}}
+                log = folder / "run.log"
+                if log.exists():
+                    lines = log.read_text(errors="replace").splitlines()
+                    saved["logs"] = [{"time": line.split(" ", 1)[0], "level": "INFO", "message": line}
+                                     for line in lines[-250:]]
+                    if lines and "T" in lines[0].split(" ", 1)[0]:
+                        saved["created_at"] = lines[0].split(" ", 1)[0]
+                source = folder / "documents.jsonl"
+                if source.exists():
+                    rows = [json.loads(line) for line in source.read_text().splitlines() if line.strip()]
+                    saved["progress"] = {"processed": len(rows), "ok": sum(r.get("status") == "OK" for r in rows),
+                        "partial": sum(r.get("status") == "PARTIAL" for r in rows), "failed": sum(r.get("status") == "FAILED" for r in rows),
+                        "attachments": sum(len(r.get("attachments") or []) for r in rows)}
+            if saved["status"] in {"RUNNING", "QUEUED"}:
+                saved.update(status="INTERRUPTED", error="서버 재시작으로 중단되었습니다. 설정을 불러와 새 수집을 시작하세요.")
+            config = {k: v for k, v in saved["config"].items() if k in allowed}
+            config["llm_api_key"] = ""
+            job = Job(saved["job_id"], CrawlConfig(**config), folder)
+            for key in ("status", "created_at", "started_at", "finished_at", "progress", "logs", "error", "name", "notes"):
+                if key in saved:
+                    setattr(job, key, saved[key])
+            JOBS[job.job_id] = job
+            persist_crawl(job)
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+
+
 async def _run_job(job: Job):
+    from performance import StageTimer, write_json
+    timer = StageTimer()
     job.status = "RUNNING"
+    job.started_at = datetime.now().astimezone().isoformat(timespec="seconds")
+    persist_crawl(job)
     log_file = job.job_dir / "run.log"
 
     async def emit(level: str, message: str):
@@ -111,6 +187,7 @@ async def _run_job(job: Job):
 
     async def progress(data: dict[str, Any]):
         job.progress.update(data)
+        persist_crawl(job)
 
     try:
         counters = await run_crawl(job.config, job.job_dir, job.stop_event, emit, progress)
@@ -122,6 +199,11 @@ async def _run_job(job: Job):
         await emit("ERROR", f"작업 전체 실패: {e!r}")
     finally:
         job.finished_at = datetime.now().astimezone().isoformat(timespec="seconds")
+        write_json(job.job_dir / "performance.json", {"status": job.status, "job_id": job.job_id,
+            "year_start": job.config.year_start, "year_end": job.config.year_end,
+            "counters": job.progress, "resources": timer.finish(), "error": job.error,
+            "llm_enabled": job.config.use_llm, "model_tokens": 0 if not job.config.use_llm else None})
+        persist_crawl(job)
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -136,7 +218,16 @@ async def health():
 
 @app.post("/api/jobs/start")
 async def start_job(req: StartRequest):
-    cfg = CrawlConfig(**req.model_dump())
+    values = req.model_dump(exclude={"use_selected_model"})
+    if req.use_llm and req.use_selected_model:
+        from model_control import control
+        try:
+            route = await asyncio.to_thread(control.route, "chat")
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+        values.update(llm_endpoint=route["endpoint"], llm_model=route["model"],
+                      llm_api_key=route["api_key"], llm_provider=route["provider"])
+    cfg = CrawlConfig(**values)
     if cfg.chunk_overlap >= cfg.chunk_size:
         raise HTTPException(400, "chunk_overlap은 chunk_size보다 작아야 한다.")
     if cfg.use_llm and (not cfg.llm_endpoint or not cfg.llm_model):
@@ -149,13 +240,29 @@ async def start_job(req: StartRequest):
     (job_dir / "job_config.json").write_text(json.dumps(cfg.public_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     job = Job(job_id, cfg, job_dir)
     JOBS[job_id] = job
+    persist_crawl(job)
     job.task = asyncio.create_task(_run_job(job))
     return job.public()
 
 
 @app.get("/api/jobs")
 async def list_jobs():
-    return [j.public() for j in list(JOBS.values())[-30:]][::-1]
+    return [j.public() for j in sorted(JOBS.values(), key=lambda j: j.created_at, reverse=True)]
+
+
+class CrawlHistoryEdit(BaseModel):
+    name: str = Field("", max_length=200)
+    notes: str = Field("", max_length=4000)
+
+
+@app.patch("/api/jobs/{job_id}")
+async def edit_crawl(job_id: str, req: CrawlHistoryEdit):
+    job = JOBS.get(job_id)
+    if not job:
+        raise HTTPException(404, "작업을 찾을 수 없습니다.")
+    job.name, job.notes = req.name, req.notes
+    persist_crawl(job)
+    return job.public()
 
 
 @app.get("/api/jobs/{job_id}")
@@ -207,6 +314,9 @@ async def get_artifact(job_id: str, name: str):
         "rag_chunks.jsonl": job.job_dir / "rag_chunks.jsonl",
         "run.log": job.job_dir / "run.log",
         "job_config.json": job.job_dir / "job_config.json",
+        "performance.json": job.job_dir / "performance.json",
+        "filtered_documents.jsonl": job.job_dir / "filtered_documents.jsonl",
+        "job_status.json": job.job_dir / "job_status.json",
     }
     path = mapping.get(name)
     if not path or not path.exists():
@@ -230,22 +340,39 @@ async def archive_job(job_id: str):
 
 @app.post("/api/llm/test")
 async def llm_test(req: LLMTestRequest):
-    return await test_llm(
-        req.endpoint or DEFAULT_LLM_ENDPOINT,
-        req.api_key or DEFAULT_LLM_API_KEY,
-        req.model or DEFAULT_LLM_MODEL,
-    )
+    endpoint = req.endpoint or DEFAULT_LLM_ENDPOINT
+    # .env의 API 키는 .env가 가리키는 엔드포인트에만 쓴다. 다른 엔드포인트를 요청했는데
+    # 키를 비웠다면 그 키를 보내지 않는다 — 그러지 않으면 공격자가 endpoint만 자기 서버로
+    # 바꿔 보내서 서버가 가진 진짜 LLM_API_KEY를 Authorization 헤더로 받아갈 수 있다(SSRF).
+    api_key = req.api_key or (DEFAULT_LLM_API_KEY if endpoint == DEFAULT_LLM_ENDPOINT else "")
+    return await test_llm(endpoint, api_key, req.model or DEFAULT_LLM_MODEL)
 
 
 # ---------------------------------------------------------------------------
 # RAG 질의응답
 # ---------------------------------------------------------------------------
 
-RAG_DB_DIR = BASE_DIR / "vectordb"
-RAG_DATASET_DIR = BASE_DIR / "dataset"
+RAG_DB_DIR = Path(os.getenv("RAG_DB_DIR") or str(BASE_DIR / "vectordb"))
+RAG_DATASET_DIR = Path(os.getenv("RAG_DATASET_DIR") or str(BASE_DIR / "dataset"))
+RAG_FIGURES_DIR = Path(os.getenv("RAG_FIGURES_DIR") or str(RAG_DATASET_DIR / "figures"))
 FIGURE_ID_RE = re.compile(r"^[0-9a-f]{20}$")
 _engine = None
 _engine_lock = threading.Lock()
+_managed_engines = {}
+
+
+def _get_managed_engine(route, database):
+    from model_api import metrics
+    from rag_index import FuriosaClient
+    from rag_answer import AnswerEngine
+    key = database["path"]
+    with _engine_lock:
+        if key not in _managed_engines:
+            client = FuriosaClient(metrics=metrics, embedding_endpoint=route["endpoint"], embedding_model=route["model"],
+                                   embedding_provider="ollama" if route["provider"] == "ollama" else "openai")
+            client.embed_headers = {"Authorization": f"Bearer {route['api_key']}"} if route.get("api_key") else {}
+            _managed_engines[key] = AnswerEngine(Path(key), client)
+        return _managed_engines[key]
 
 
 def _get_engine():
@@ -264,8 +391,21 @@ def _get_engine():
 @app.on_event("startup")
 async def _warm_rag() -> None:
     # 첫 질문이 느리지 않도록 색인을 미리 올린다(없으면 조용히 건너뜀)
-    if (RAG_DB_DIR / "bm25.pkl").exists():
-        threading.Thread(target=lambda: _safe(_get_engine), daemon=True).start()
+    def warm():
+        from model_control import control
+        route = control.route("embedding")
+        database = control.database(route)
+        if database["ready"]:
+            _get_managed_engine(route, database)
+    threading.Thread(target=lambda: _safe(warm), daemon=True).start()
+
+
+@app.on_event("shutdown")
+async def _close_rag() -> None:
+    with _engine_lock:
+        for engine in _managed_engines.values():
+            engine.close()
+        _managed_engines.clear()
 
 
 def _safe(fn):
@@ -283,9 +423,23 @@ class AskRequest(BaseModel):
 
 @app.post("/api/ask")
 async def ask(req: AskRequest):
-    engine = await asyncio.to_thread(_get_engine)
+    from model_control import control
+    def prepare():
+        settings = control.settings()
+        routes = {role: control.route(role, settings, require_ready=role != "vision") for role in ("embedding", "chat", "vision")}
+        database = control.database(routes["embedding"])
+        if not database["ready"]:
+            raise HTTPException(409, "선택한 임베딩 모델의 벡터DB가 없습니다. 장비·모델 탭에서 벡터DB를 생성하세요.")
+        local_answer = any(routes[r]["provider"] != "api" for r in ("chat", "vision"))
+        runtime = {**routes, "rerank": settings["rerank"], "context_chars": 700 if local_answer else 1100, "max_tokens": 1500}
+        return _get_managed_engine(routes["embedding"], database), runtime
     try:
-        res = await asyncio.to_thread(engine.answer, req.question.strip(), req.k, req.year)
+        engine, runtime = await asyncio.to_thread(prepare)
+        res = await asyncio.to_thread(engine.answer, req.question.strip(), req.k, req.year, True, runtime)
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
     except Exception as e:
         raise HTTPException(502, f"답변 생성 실패: {e!r}")
     for s in res["sources"]:
@@ -297,7 +451,11 @@ async def ask(req: AskRequest):
 async def figure_image(figure_id: str):
     if not FIGURE_ID_RE.match(figure_id):
         raise HTTPException(400, "잘못된 도표 ID")
-    path = RAG_DATASET_DIR / "figures" / f"{figure_id}.png"
+    path = RAG_FIGURES_DIR / f"{figure_id}.png"
+    if not path.exists():
+        from version_store import store
+        path = next((Path(d["path"]) / "figures" / f"{figure_id}.png" for d in store.datasets()
+                     if (Path(d["path"]) / "figures" / f"{figure_id}.png").exists()), path)
     if not path.exists():
         raise HTTPException(404, "도표 이미지가 없다.")
     return FileResponse(path, media_type="image/png")
@@ -305,16 +463,26 @@ async def figure_image(figure_id: str):
 
 @app.get("/api/rag/status")
 async def rag_status():
-    stats_path = RAG_DATASET_DIR / "build_stats.json"
+    from model_control import control
+    try:
+        route = await asyncio.to_thread(control.route, "embedding", require_ready=False)
+        database = control.database(route)
+    except ValueError:
+        database = {"ready": False}
+    from version_store import store
+    dataset = database.get("dataset") or next((d for d in await asyncio.to_thread(store.datasets)
+        if d["sha256"] == database.get("dataset_sha256")), {})
+    stats_path = Path(dataset.get("snapshot_path") or dataset.get("path") or database.get("dataset_path") or RAG_DATASET_DIR) / "build_stats.json"
     stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.exists() else {}
-    titles = sorted({f["title"] for f in stats.get("files", [])})
+    titles = dataset.get("titles") or sorted({f["title"] for f in stats.get("files", [])})
     years = sorted({int(y) for t in titles for y in re.findall(r"(19[5-9]\d|20[0-4]\d)", t)}, reverse=True)
     return {
-        "index_ready": (RAG_DB_DIR / "bm25.pkl").exists(),
-        "engine_loaded": _engine is not None,
+        "index_ready": database["ready"],
+        "engine_loaded": database.get("path") in _managed_engines,
+        "database": database,
         "documents": titles,
         "years": years,
-        "chunks": stats.get("chunks", 0),
+        "chunks": database.get("points", 0),
         "figure_chunks": stats.get("figure_chunks", 0),
     }
 

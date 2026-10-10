@@ -11,17 +11,22 @@
   <header>
     <h1>국방부 정책자료집 수집·RAG 구축기</h1>
     <p>국방부 정책자료를 수집하고, 원문·표·도표를 근거로 질문에 답한다.</p>
+    <div class="hardwareStrip" id="hardwareStrip" aria-live="polite">서버 장비 확인 중…</div>
   </header>
 
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="ask" role="tab" aria-selected="true">질의응답</button>
     <button class="tab" data-tab="crawl" role="tab" aria-selected="false">문서 수집</button>
+    <button class="tab" data-tab="models" role="tab" aria-selected="false">장비·모델</button>
+    <button class="tab" data-tab="ocr" role="tab" aria-selected="false">OCR 실험</button>
+    <button class="tab" data-tab="vector" role="tab" aria-selected="false">VectorDB 관리</button>
   </nav>
 
   <div id="tab-ask" class="tabPanel">
     <section class="card">
       <h2>국방 정책자료 질의응답</h2>
       <p class="hint" id="ragStatus">색인 상태 확인 중…</p>
+      <p class="hint" id="activeModels">AI 모델 확인 중…</p>
       <div class="askRow">
         <textarea id="question" rows="2" maxlength="500" placeholder="예: 북한 특수작전군 병력 규모는? (Ctrl+Enter로 질문)"></textarea>
         <div class="askSide">
@@ -43,11 +48,21 @@
 
   <div id="tab-crawl" class="tabPanel" hidden>
   <section class="card">
+    <div class="sectionHead"><h2>수집 기록</h2><button id="refreshCrawlHistory" class="secondary">새로고침</button></div>
+    <div class="historyFilters"><label>기록 검색<input id="crawlHistorySearch" placeholder="이름·분류·연도·메모"></label><label>상태<select id="crawlHistoryStatus"><option value="">전체</option><option>RUNNING</option><option>COMPLETED</option><option>STOPPED</option><option>FAILED</option><option>INTERRUPTED</option><option>IMPORTED</option></select></label></div>
+    <div class="tableWrap"><table><thead><tr><th>수집 시작 (한국 시간)</th><th>이름·수집 범위</th><th>상태</th><th>문서 / 첨부</th><th>관리</th></tr></thead><tbody id="crawlHistory"></tbody></table></div>
+    <div id="crawlHistoryDetail" hidden></div>
+  </section>
+  <section class="card">
     <h2>1. 수집 설정</h2>
     <div class="grid">
       <label class="span2">시작 URL<input id="start_url" value="https://www.mnd.go.kr/mnd/173/subview.do"></label>
       <label class="span2">출력 루트<input id="output_root" value="data/runs"></label>
       <label>카테고리<input id="category" value="전체" title="전체 = 모든 분류를 하나씩 수집. 특정 분류만: 국방백서, 병 복지 길라잡이 (쉼표 구분)"></label>
+      <label class="check"><input id="filter_years" type="checkbox" checked> 발간연도 범위 제한</label>
+      <label>시작 연도<input id="year_start" type="number" min="1900" max="2100"></label>
+      <label>종료 연도<input id="year_end" type="number" min="1900" max="2100"></label>
+      <div class="span2 actions"><button id="recentFiveYears" class="secondary">최근 5개년 적용</button><span class="hint">올해 포함 5개년. 발간일이 없으면 제목 연도를 사용하며, 연도 미확인 자료는 제외합니다.</span></div>
       <label>페이지 제한 (0=전체)<input id="max_pages" type="number" min="0" value="0"></label>
       <label>문서 제한 (0=전체)<input id="max_items" type="number" min="0" value="0"></label>
       <label>문서 간 대기(초)<input id="delay_sec" type="number" min="0.2" step="0.1" value="1.2"></label>
@@ -69,10 +84,10 @@
   </section>
 
   <section class="card">
-    <h2>3. Furiosa AI LLM (선택)</h2>
+    <h2>3. 수집 메타데이터용 LLM (선택)</h2>
     <div class="grid">
       <label class="check"><input id="use_llm" type="checkbox"> 메타데이터·목차 누락값 보강에 LLM 사용</label>
-      <span></span>
+      <label class="check"><input id="use_selected_model" type="checkbox" checked> 장비·모델 탭에서 선택한 LLM 사용</label>
       <label>Endpoint<input id="llm_endpoint" value="https://endpoint.access.furiosa.dev/v1" placeholder="https://your-endpoint.example/v1"></label>
       <label>Model<input id="llm_model" value="furiosa-ai/gpt-oss-120b" placeholder="모델 ID"></label>
       <label class="span2">API Key<input id="llm_api_key" type="password" autocomplete="off" placeholder="비워두면 서버 .env의 LLM_API_KEY 사용 (job_config.json에는 저장되지 않음)"></label>
@@ -94,6 +109,7 @@
       <div><b id="ok">0</b><span>정상</span></div>
       <div><b id="partial">0</b><span>부분성공</span></div>
       <div><b id="failed">0</b><span>실패</span></div>
+      <div><b id="year_filtered">0</b><span>연도 제외</span></div>
       <div><b id="attachments">0</b><span>첨부</span></div>
       <div><b id="chunks">0</b><span>RAG 청크</span></div>
     </div>
@@ -113,8 +129,74 @@
     </tr></thead><tbody></tbody></table></div>
   </section>
   </div>
+  <div id="tab-models" class="tabPanel" hidden>
+    <section class="card">
+      <div class="sectionHead"><h2>서버 장비</h2><button id="refreshHardware" class="secondary">새로고침</button></div>
+      <p class="hint" id="hostSummary">장비 상태 확인 중…</p>
+      <div class="hostMetrics" id="hostMetrics"></div>
+      <div class="gpuGrid" id="gpuCards"></div>
+      <p class="hint" id="hardwarePolicy"></p>
+    </section>
+    <section class="card">
+      <h2>AI 실행 설정</h2>
+      <div class="grid">
+        <label>실행 방식<select id="executionMode"><option value="auto">자동 — GPU 장비는 로컬, GPU 없는 장비는 API</option><option value="local">온프레미스 — 로컬 GPU 모델만</option><option value="api">API — 원격 모델만</option></select></label>
+        <label class="check"><input id="modelRerank" type="checkbox"> Furiosa API 리랭킹 사용</label>
+      </div>
+      <p class="hint" id="recommendation"></p>
+      <div class="modelRoles" id="modelRoles"></div>
+      <div class="actions"><button id="saveModels">변경 적용</button><span id="modelMessage" role="status" aria-live="polite"></span></div>
+    </section>
+    <section class="card">
+      <h2>선택한 임베딩의 벡터DB</h2>
+      <p id="modelDatabase"></p>
+      <div class="actions"><button id="buildModelIndex" class="secondary">이 모델로 벡터DB 생성</button><span class="hint">임베딩 모델을 바꾸면 해당 모델로 색인을 생성합니다.</span></div>
+    </section>
+    <section class="card">
+      <h2>모델 서버와 GPU 로딩</h2>
+      <div id="runtimeServers"></div>
+      <p class="hint">GPU 사용률은 실제 작업 중 높아집니다. 모델은 사용 가능한 GPU 메모리에 맞춰 로딩됩니다.</p>
+    </section>
+    <section class="card">
+      <h2>작업 기록·관리</h2>
+      <div class="historyFilters"><label>검색<input id="taskSearch" placeholder="작업 이름·모델·문서·메모"></label><label>작업 종류<select id="taskKind"><option value="">전체</option><option value="download">모델 다운로드</option><option value="index">VectorDB 생성</option><option value="ocr">OCR</option><option value="test">연결 검사</option><option value="settings">모델 설정 변경</option><option value="activate">DB 사용 버전 변경</option></select></label><label>상태<select id="taskStatus"><option value="">전체</option><option value="running">진행 중</option><option value="complete">완료</option><option value="failed">실패</option><option value="cancelled">중지</option><option value="interrupted">서버 재시작으로 중단</option></select></label></div>
+      <div id="modelJobs" aria-live="polite">기록 확인 중…</div><div id="taskDetail" hidden></div>
+    </section>
+  </div>
+  <div id="tab-ocr" class="tabPanel" hidden>
+    <section class="card">
+      <h2>PDF 페이지 OCR</h2>
+      <p class="hint" id="ocrModelSummary">장비·모델 탭에서 OCR 모델을 선택하세요.</p>
+      <div class="grid">
+        <label class="span2">수집한 PDF<select id="ocrDocument"><option value="">PDF 목록을 불러오는 중…</option></select></label>
+        <label>시작 PDF 쪽<input id="ocrPageStart" type="number" min="1" value="20"></label>
+        <label>끝 PDF 쪽<input id="ocrPageEnd" type="number" min="1" value="20"></label>
+        <label>렌더링 해상도<select id="ocrDpi"><option value="150">150 DPI</option><option value="200">200 DPI</option><option value="300">300 DPI</option></select></label>
+      </div>
+      <p class="hint">한 번에 최대 10쪽을 처리합니다. 비교 결과는 별도로 저장하며 벡터DB에는 자동 반영하지 않습니다.</p>
+      <div class="actions"><button id="startOCR">OCR 실행</button><span id="ocrMessage" role="status" aria-live="polite"></span></div>
+    </section>
+    <section class="card" id="ocrOriginal" hidden><div class="sectionHead"><h2>원문 미리보기</h2><a id="ocrOriginalPDF" target="_blank" rel="noreferrer">원본 PDF 열기</a></div><p class="hint" id="ocrPreviewLabel"></p><a id="ocrPreviewLink" target="_blank" rel="noreferrer"><img id="ocrPreviewImage" class="originalPage" alt="선택한 PDF 원문 페이지"></a></section>
+    <section class="card" id="ocrOutput" hidden><h2>페이지별 전사·성능</h2><div id="ocrResults"></div></section>
+    <section class="card"><h2>OCR 실험 기록</h2><div id="ocrHistory"></div></section>
+  </div>
+  <div id="tab-vector" class="tabPanel" hidden>
+    <section class="card">
+      <div class="sectionHead"><h2>VectorDB 새 버전 생성</h2><button id="refreshVector" class="secondary">새로고침</button></div>
+      <p class="hint">모델·데이터셋 조합마다 별도 DB를 생성합니다. 기존 버전은 보존하며, 생성 후 사용 버전을 선택하세요.</p>
+      <div class="grid">
+        <label>임베딩 모델<select id="vectorModel"></select></label><label>데이터셋<select id="vectorDataset"></select></label>
+        <label>버전 이름<input id="vectorName" maxlength="200" placeholder="예: 최근 5개년 · Qwen 4B · 1차"></label><label>메모<input id="vectorNotes" maxlength="4000" placeholder="변경 이유·비교 목적"></label>
+      </div>
+      <p id="vectorDatasetInfo" class="hint"></p>
+      <div class="actions"><button id="createVector">새 버전 생성</button><span id="vectorMessage" role="status"></span></div>
+    </section>
+    <section class="card"><h2>VectorDB 버전 기록</h2><div class="historyFilters"><label>검색<input id="vectorSearch" placeholder="이름·모델·데이터셋·버전·메모"></label></div><div id="vectorVersions"></div><div id="vectorDetail" hidden></div></section>
+  </div>
 </div>
 <script src="/static/app.js"></script>
 <script src="/static/ask.js"></script>
+<script src="/static/models.js"></script>
+<script src="/static/management.js"></script>
 </body>
 </html>

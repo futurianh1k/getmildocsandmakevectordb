@@ -1,0 +1,26 @@
+# 수집 원본·데이터셋·벡터DB는 수 GB다. 빌드 컨텍스트에 들어가면 안 되고,
+# 컨테이너에서는 volume 으로 마운트한다 (docker-compose.yml 참고).
+data/
+dataset/
+vectordb/
+eval/
+*.zip
+
+.venv/
+.venv-ocr/
+.venv-models/
+venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+
+.git/
+.gitignore
+.env
+.env.*
+!.env.example
+
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db

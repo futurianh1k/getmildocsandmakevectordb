@@ -1,0 +1,5 @@
+# 전용 .venv-ocr 환경. Paddle GPU 런타임은 CUDA별 공식 index에서 별도 설치한다.
+paddleocr==3.7.0
+tesserocr==2.11.0
+pymupdf==1.28.2
+httpx==0.28.1

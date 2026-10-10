@@ -19,7 +19,8 @@ from playwright.async_api import async_playwright, BrowserContext, Page, Timeout
 from llm import enrich_metadata
 from models import CrawlConfig, AttachmentRecord, DocumentRecord
 from rag import build_chunks, convert_office_to_pdf, extract_any, guess_toc, write_jsonl
-from storage import append_global, load_completed_urls_in_runs, sanitize_filename, save_document, sha256_file, unique_path
+from storage import (append_global, load_completed_urls_in_runs, resolve_job_path, sanitize_filename,
+                     save_document, sha256_file, to_job_relative, unique_path)
 
 DETAIL_HINT = "selectPublicationUser.do"
 PAGE_INDEX_RE = re.compile(r"(?:[?&])pageIndex=(\d+)", re.I)
@@ -383,7 +384,7 @@ async def discover_attachment_candidates(page: Page) -> list[dict]:
     return out
 
 
-async def _save_response_attachment(context: BrowserContext, candidate: dict, detail_url: str, folder: Path, post_title: str, overwrite: bool) -> AttachmentRecord | None:
+async def _save_response_attachment(context: BrowserContext, candidate: dict, detail_url: str, folder: Path, post_title: str, overwrite: bool, job_dir: Path) -> AttachmentRecord | None:
     url = candidate.get("direct_url") or ""
     if not url:
         return None
@@ -412,7 +413,7 @@ async def _save_response_attachment(context: BrowserContext, candidate: dict, de
             display_title=candidate.get("label") or stem,
             source_url=url,
             original_name=original or Path(urlparse(url).path).name,
-            local_path=str(dest.resolve()),
+            local_path=to_job_relative(dest, job_dir),
             extension=dest.suffix.lower(),
             content_type=ctype,
             size_bytes=dest.stat().st_size,
@@ -422,7 +423,7 @@ async def _save_response_attachment(context: BrowserContext, candidate: dict, de
         return None
 
 
-async def _click_attachment(page: Page, candidate: dict, folder: Path, post_title: str, overwrite: bool) -> AttachmentRecord | None:
+async def _click_attachment(page: Page, candidate: dict, folder: Path, post_title: str, overwrite: bool, job_dir: Path) -> AttachmentRecord | None:
     selector = "a, button, input[type=button], input[type=submit]"
     idx = candidate.get("dom_index")
     try:
@@ -443,7 +444,7 @@ async def _click_attachment(page: Page, candidate: dict, folder: Path, post_titl
             display_title=candidate.get("label") or stem,
             source_url=dl.url or candidate.get("href") or page.url,
             original_name=suggested,
-            local_path=str(dest.resolve()),
+            local_path=to_job_relative(dest, job_dir),
             extension=dest.suffix.lower(),
             content_type="",
             size_bytes=dest.stat().st_size,
@@ -656,6 +657,12 @@ async def process_detail(
         meta["category"] = category
     meta["department"] = meta["department"] or item.get("author", "")
     meta["publication_date"] = meta["publication_date"] or item.get("publication_date", "")
+    if publication_year(meta["publication_date"]) is None and publication_year(item.get("publication_date", "")) is not None:
+        meta["publication_date"] = item["publication_date"]
+    if not year_allowed(config, meta["publication_date"], title):
+        record_year_exclusion(job_dir, config, item, meta["publication_date"], title)
+        await emit("INFO", f"연도 범위 제외 (발간연도 {publication_year(meta['publication_date'], title) or '미확인'}): {title}")
+        return "FILTERED"
     doc_id = hashlib.sha1(item["detail_url"].encode("utf-8")).hexdigest()[:16]
     base = docs_root / sanitize_filename(category) if category else docs_root
     folder = base / sanitize_filename(title)
@@ -668,9 +675,9 @@ async def process_detail(
     for cand in candidates:
         if stop_event.is_set():
             break
-        att = await _save_response_attachment(context, cand, detail.url, folder, title, config.overwrite)
+        att = await _save_response_attachment(context, cand, detail.url, folder, title, config.overwrite, job_dir)
         if att is None:
-            att = await _click_attachment(detail, cand, folder, title, config.overwrite)
+            att = await _click_attachment(detail, cand, folder, title, config.overwrite, job_dir)
         if att and att.sha256 not in seen_hashes:
             seen_hashes.add(att.sha256)
             attachments.append(att)
@@ -678,22 +685,25 @@ async def process_detail(
             await emit("INFO", f"첨부 저장: {Path(att.local_path).name}")
         elif att and att.local_path not in {a.local_path for a in attachments}:
             # 같은 내용의 중복 다운로드 파일은 남기지 않는다.
-            Path(att.local_path).unlink(missing_ok=True)
+            resolve_job_path(job_dir, att.local_path).unlink(missing_ok=True)
 
     all_text_parts = []
     all_chunks = []
+    attachment_pages = {}
     for att in attachments:
-        path = Path(att.local_path)
+        path = resolve_job_path(job_dir, att.local_path)
         extraction_path = path
         if config.convert_to_pdf and path.suffix.lower() in OFFICE_EXTS:
-            converted = convert_office_to_pdf(path, folder / "converted_pdf")
+            converted = await asyncio.to_thread(convert_office_to_pdf, path, folder / "converted_pdf")
             if converted:
-                att.converted_pdf_path = str(converted.resolve())
+                att.converted_pdf_path = to_job_relative(converted, job_dir)
                 extraction_path = converted
                 await emit("INFO", f"PDF 변환: {path.name} -> {converted.name}")
-        pages = extract_any(extraction_path)
+        await emit("INFO", f"원문 추출: {path.name}")
+        pages = await asyncio.to_thread(extract_any, extraction_path)
         if not pages and extraction_path != path:
-            pages = extract_any(path)
+            pages = await asyncio.to_thread(extract_any, path)
+        attachment_pages[att.local_path] = pages
         if pages:
             att.extraction_status = "OK"
             for pg in pages:
@@ -711,10 +721,11 @@ async def process_detail(
         "toc": toc,
     }
     if config.use_llm:
-        await emit("INFO", "Furiosa LLM 메타데이터 보강 실행")
+        await emit("INFO", f"{config.llm_provider} · {config.llm_model} 메타데이터 보강 실행")
         enriched = await enrich_metadata(
             config.llm_endpoint, config.llm_api_key, config.llm_model,
             title, enriched, meta["page_text"], original_text,
+            provider=config.llm_provider,
         )
 
     # LLM 보강값으로 최종 청크 생성
@@ -722,10 +733,8 @@ async def process_detail(
     if config.enable_rag:
         per_doc_chunks = []
         for att in attachments:
-            path = Path(att.converted_pdf_path or att.local_path)
-            pages = extract_any(path)
-            if not pages and att.converted_pdf_path:
-                pages = extract_any(Path(att.local_path))
+            path = resolve_job_path(job_dir, att.converted_pdf_path or att.local_path)
+            pages = attachment_pages.get(att.local_path, [])
             if pages:
                 per_doc_chunks.extend(build_chunks(
                     doc_id, title, enriched.get("department", ""), enriched.get("publication_date", ""),
@@ -757,8 +766,8 @@ async def process_detail(
         list_url=list_url,
         attachments=attachments,
         original_text=original_text,
-        original_text_path=str(original_text_path.resolve()) if original_text else "",
-        rag_chunks_path=str(rag_path.resolve()) if all_chunks else "",
+        original_text_path=to_job_relative(original_text_path, job_dir) if original_text else "",
+        rag_chunks_path=to_job_relative(rag_path, job_dir) if all_chunks else "",
         status=status,
         error=error,
         downloaded_at=datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -769,7 +778,34 @@ async def process_detail(
     return status
 
 
+def publication_year(date: str, title: str = "") -> int | None:
+    """발간일 우선. 조회수가 날짜 칸으로 잘못 추출된 경우 제목 연도로 보완한다."""
+    for value in ("" if re.search(r"조회|열람", date or "") else date or "", title or ""):
+        match = re.search(r"(?<!\d)((?:19|20)\d{2})(?!\d)", value)
+        if match:
+            return int(match.group(1))
+    return None
+
+
+def year_allowed(config: CrawlConfig, date: str, title: str) -> bool:
+    if config.year_start is None:
+        return True
+    year = publication_year(date, title)
+    return year is not None and config.year_start <= year <= config.year_end
+
+
+def record_year_exclusion(job_dir: Path, config: CrawlConfig, item: dict, date: str, title: str) -> None:
+    year = publication_year(date, title)
+    with (job_dir / "filtered_documents.jsonl").open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps({"title": title, "source_url": item["detail_url"], "publication_date": date,
+            "publication_year": year, "reason": "year_unknown" if year is None else "outside_range",
+            "year_start": config.year_start, "year_end": config.year_end}, ensure_ascii=False) + "\n")
+
+
 def _count_result(counters: dict[str, Any], status: str) -> None:
+    if status == "FILTERED":
+        counters["year_filtered"] = counters.get("year_filtered", 0) + 1
+        return
     counters["processed"] += 1
     if status == "OK":
         counters["ok"] += 1
@@ -835,6 +871,12 @@ async def _crawl_by_category(
                 if limit_reached():
                     break
                 title = item["title"]
+                if config.title_keywords and not any(word in title for word in config.title_keywords):
+                    continue
+                if config.year_start is not None and publication_year(item.get("publication_date", "")) is not None and not year_allowed(config, item["publication_date"], title):
+                    record_year_exclusion(job_dir, config, item, item["publication_date"], title)
+                    _count_result(counters, "FILTERED")
+                    continue
                 if item["detail_url"] in done_urls and not config.overwrite:
                     counters["skipped"] += 1
                     await emit("INFO", f"완료 이력 건너뜀: {title}")
@@ -928,6 +970,8 @@ async def _crawl_by_links(
                 break
             if config.max_items and counters["processed"] >= config.max_items:
                 break
+            if config.title_keywords and not any(word in item["title"] for word in config.title_keywords):
+                continue
             if item["detail_url"] in done_urls and not config.overwrite:
                 counters["skipped"] += 1
                 await emit("INFO", f"완료 이력 건너뜀: {item['title']}")
@@ -982,8 +1026,10 @@ async def run_crawl(
     # 같은 출력 폴더의 이전 작업들에서 첨부까지 저장 완료된 문서는 다시 받지 않는다.
     done_runs = {} if config.overwrite else load_completed_urls_in_runs(job_dir.parent)
     done_urls = set(done_runs)
-    counters = {"processed": 0, "ok": 0, "partial": 0, "failed": 0, "skipped": 0, "attachments": 0, "chunks": 0, "page": 1}
+    counters = {"processed": 0, "ok": 0, "partial": 0, "failed": 0, "skipped": 0, "year_filtered": 0, "attachments": 0, "chunks": 0, "page": 1}
     await emit("INFO", f"작업 폴더: {job_dir}")
+    if config.year_start is not None:
+        await emit("INFO", f"수집 범위: {config.year_start}~{config.year_end}년 (발간일 우선, 없으면 제목 연도; 미확인 제외)")
     if config.overwrite:
         await emit("INFO", "덮어쓰기 모드: 기존 수집 이력과 관계없이 모두 다시 수집한다.")
     else:

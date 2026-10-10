@@ -1,0 +1,6 @@
+# PyTorch GPU 런타임은 별도 공식 CUDA index에서 설치한다 (docs/on-premise.md).
+transformers==4.57.6
+accelerate==1.12.0
+fastapi==0.142.2
+uvicorn==0.40.0
+pillow==12.3.0

@@ -1,0 +1,77 @@
+# Rocky Linux 9 (Python 3.12) 기반. Ubuntu 이미지는 Dockerfile 을 쓴다.
+#
+#   docker build -f Dockerfile.rocky -t mndrag:rocky .
+#   docker build -f Dockerfile.rocky -t mndrag:rocky --build-arg INSTALL_BROWSER=0 .
+#   docker build -f Dockerfile.rocky -t mndrag:rocky --build-arg INSTALL_LIBREOFFICE=1 .
+#
+# Rocky 8 을 쓰려면 ROCKY_VERSION=8 로 바꾼다. 8 의 기본 python3 는 3.6 이라 코드가 돌지 않으므로
+# 두 경우 모두 appstream 의 python3.12 를 명시적으로 설치한다.
+
+ARG ROCKY_VERSION=9
+FROM rockylinux/rockylinux:${ROCKY_VERSION}
+
+ARG INSTALL_BROWSER=1
+ARG INSTALL_LIBREOFFICE=0
+# 1 이면 pytest/reportlab 까지 넣어 컨테이너 안에서 tests/ 를 돌릴 수 있다.
+ARG INSTALL_DEV=0
+
+ENV PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1 \
+    PIP_NO_CACHE_DIR=1 \
+    VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH \
+    PLAYWRIGHT_BROWSERS_PATH=/opt/ms-playwright \
+    # bind mount 소유자와 맞추려고 임의의 uid 로 띄울 수 있다(docker-compose.yml 의 user:).
+    # 그 uid 는 /etc/passwd 에 없어 HOME 이 비므로 캐시 경로를 미리 고정한다.
+    HOME=/tmp \
+    XDG_CACHE_HOME=/tmp/.cache
+
+# Playwright 의 `install --with-deps` 는 rhel 계열을 지원하지 않는다.
+# 아래 목록은 Chromium 바이너리의 ldd 출력을 rpm -qf 로 역산한 것이다.
+RUN set -eux; \
+    dnf -y --setopt=install_weak_deps=False install \
+        python3.12 python3.12-devel python3.12-pip \
+        gcc gcc-c++ make; \
+    if [ "$INSTALL_BROWSER" = "1" ]; then \
+        dnf -y --setopt=install_weak_deps=False install \
+            alsa-lib atk at-spi2-atk at-spi2-core cairo cups-libs dbus-libs expat \
+            fontconfig freetype fribidi glib2 libdrm libX11 libXau libxcb \
+            libXcomposite libXdamage libXext libXfixes libxkbcommon libXrandr \
+            libXrender mesa-libgbm nspr nss nss-util pango pixman \
+            liberation-fonts google-noto-sans-cjk-ttc-fonts; \
+    fi; \
+    if [ "$INSTALL_LIBREOFFICE" = "1" ]; then \
+        dnf -y --setopt=install_weak_deps=False install \
+            libreoffice-core libreoffice-writer libreoffice-calc libreoffice-impress libreoffice-filters; \
+    fi; \
+    dnf clean all; rm -rf /var/cache/dnf
+
+RUN python3.12 -m venv "$VIRTUAL_ENV" && pip install --upgrade pip wheel
+
+COPY requirements.txt requirements-dev.txt ./
+RUN if [ "$INSTALL_DEV" = "1" ]; then pip install -r requirements-dev.txt; \
+    else pip install -r requirements.txt; fi
+
+RUN set -eux; \
+    if [ "$INSTALL_BROWSER" = "1" ]; then \
+        playwright install chromium; \
+        chmod -R a+rX "$PLAYWRIGHT_BROWSERS_PATH"; \
+    fi
+
+WORKDIR /app
+COPY . .
+
+# a+rX/a+rwX 를 주는 이유: compose 가 호스트 uid 로 컨테이너를 띄워도(bind mount 권한 때문)
+# 코드를 읽고 산출물을 쓸 수 있어야 한다.
+RUN useradd --create-home --uid 10001 app \
+    && mkdir -p /app/data/runs /app/dataset /app/vectordb /app/eval \
+    && chown -R app:app /app \
+    && chmod -R a+rX /app \
+    && chmod -R a+rwX /app/data /app/dataset /app/vectordb /app/eval /tmp
+USER app
+
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=40s --retries=3 \
+    CMD python -c "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health',timeout=4).status==200 else 1)"
+
+CMD ["uvicorn", "app:app", "--host", "0.0.0.0", "--port", "8000"]

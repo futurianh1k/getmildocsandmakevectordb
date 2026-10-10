@@ -59,8 +59,9 @@ async def enrich_metadata(
     page_text: str,
     document_text: str,
     timeout: float = 45.0,
+    provider: str = "api",
 ) -> dict[str, str]:
-    """OpenAI-compatible Furiosa endpoint로 누락 메타데이터/목차만 보강한다."""
+    """선택한 API/Ollama/vLLM으로 누락 메타데이터/목차만 보강한다."""
     if not endpoint or not model:
         return current
 
@@ -69,14 +70,15 @@ async def enrich_metadata(
         "반드시 JSON 객체만 출력한다. 키는 department, publication_date, category, toc 이다. "
         "확인할 수 없는 값은 빈 문자열로 둔다. 목차는 원문 순서를 유지하고 줄바꿈 문자열로 반환한다."
     )
+    limit = 2500 if provider != "api" else 7000
     user = f"""문서 제목: {title}
 현재 추출값: {json.dumps(current, ensure_ascii=False)}
 
 웹 상세 페이지 텍스트:
-{page_text[:7000]}
+{page_text[:limit]}
 
 문서 원문 앞부분:
-{document_text[:7000]}
+{document_text[:limit]}
 """
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -91,11 +93,12 @@ async def enrich_metadata(
         "max_tokens": 1200,
     }
     try:
-        async with httpx.AsyncClient(timeout=timeout, follow_redirects=True) as client:
-            r = await client.post(_chat_url(endpoint), headers=headers, json=payload)
-        if r.status_code >= 400:
-            return current
-        data = r.json()
+        import asyncio
+        from ai_transport import chat
+        from model_api import metrics
+        route = {"model": model, "endpoint": endpoint, "api_key": api_key, "provider": provider,
+                 "context": 8192, "roles": ["chat"]}
+        data = await asyncio.to_thread(chat, route, payload["messages"], 1200, metrics, "metadata")
         content = (((data.get("choices") or [{}])[0].get("message") or {}).get("content") or "")
         parsed = json.loads(_strip_json_fence(content))
         out = dict(current)

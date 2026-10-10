@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import os
 import re
 import time
 from pathlib import Path
@@ -20,12 +21,13 @@ import httpx
 
 from rag_index import FuriosaClient, Retriever
 
-TEXT_MODEL = "furiosa-ai/EXAONE-4.0-32B-FP8"
+TEXT_MODEL = os.getenv("RAG_TEXT_MODEL") or "furiosa-ai/EXAONE-4.0-32B-FP8"
 # 여러 판을 종합하는 추이 질문은 추론 모델이 대상·연도를 덜 혼동한다
 # (EXAONE은 "전차와 장갑차 6,900여 대"를 전차 수로 옮김, gpt-oss는 별도 수치 없음으로 처리. 생성 ~10초)
-TREND_MODEL = "furiosa-ai/gpt-oss-120b"
-VLM_MODEL = "furiosa-ai/Qwen3-VL-32B-Instruct"
-MAX_IMAGES = 2
+TREND_MODEL = os.getenv("RAG_TREND_MODEL") or "furiosa-ai/gpt-oss-120b"
+VLM_MODEL = os.getenv("RAG_VLM_MODEL") or "furiosa-ai/Qwen3-VL-32B-Instruct"
+MAX_IMAGES = int(os.getenv("RAG_MAX_IMAGES", "2"))
+CONTEXT_CHARS_PER_SOURCE = int(os.getenv("RAG_CONTEXT_CHARS_PER_SOURCE", "1800"))
 FIG_SCORE_MIN = 0.95
 # "어떻게 변해왔나", "추이", "역대" 같은 질문은 여러 판(연도)의 자료가 필요하다
 TREND_RE = re.compile(r"변해\s*왔|변화|추이|추세|역대|연도별|해마다|그동안|과거와|비교")
@@ -92,19 +94,38 @@ class AnswerEngine:
     def close(self) -> None:
         self.retriever.close()
 
-    def _chat(self, model: str, messages: list[dict], max_tokens: int = 3000) -> str:  # 추론 모델은 추론 토큰도 쓴다
-        r = httpx.post(f"{self.client.base}/chat/completions", headers=self.client.headers, timeout=180,
-                       json={"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.0})
+    def _chat(self, model: str, messages: list[dict], max_tokens: int = 3000, route: dict | None = None) -> str:  # 추론 모델은 추론 토큰도 쓴다
+        if route is not None:
+            from ai_transport import chat
+            data = chat(route, messages, max_tokens, self.client.metrics)
+            content = data["choices"][0]["message"].get("content") or ""
+            return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
+        endpoint = (os.getenv("VLM_ENDPOINT") or self.client.base).rstrip("/") if model == VLM_MODEL else self.client.base
+        headers = self.client.headers
+        if endpoint != self.client.base:
+            key = os.getenv("VLM_API_KEY", "")
+            headers = {"Authorization": f"Bearer {key}"} if key else {}
+        body = {"model": model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.0}
+        if os.getenv("RAG_DISABLE_THINKING", "false").lower() in {"1", "true", "yes"}:
+            body["chat_template_kwargs"] = {"enable_thinking": False}
+        started = time.perf_counter()
+        r = httpx.post(f"{endpoint}/chat/completions", headers=headers, timeout=180, json=body)
         r.raise_for_status()
-        content = r.json()["choices"][0]["message"].get("content") or ""
+        data = r.json()
+        self.client.metrics.record(operation="chat", model=model, endpoint=endpoint,
+                                   seconds=time.perf_counter() - started, usage=data.get("usage"), http_status=r.status_code)
+        content = data["choices"][0]["message"].get("content") or ""
         return re.sub(r"<think>.*?</think>", "", content, flags=re.S).strip()
 
-    def answer(self, question: str, k: int = 6, year: int | None = None, use_vlm: bool = True) -> dict:
+    def answer(self, question: str, k: int = 6, year: int | None = None, use_vlm: bool = True,
+               runtime: dict | None = None) -> dict:
+        use_vlm = use_vlm and os.getenv("RAG_ENABLE_VLM", "true").lower() not in {"0", "false", "no"}
         t0 = time.time()
         trend = year is None and bool(TREND_RE.search(question))
         if trend:
             # 같은 문서(판)에서 최대 2개씩만 골라 여러 연도의 근거가 들어오게 한다
-            pool = self.retriever.search(question, k=20, year=year, prefer_recent=False)
+            pool = self.retriever.search(question, k=20, year=year, prefer_recent=False,
+                                         rerank=runtime.get("rerank", False) if runtime else None)
             per_doc: dict[str, int] = {}
             hits = []
             for h in pool:
@@ -113,7 +134,8 @@ class AnswerEngine:
                     hits.append(h)
             hits = sorted(hits[: max(k, 8)], key=lambda h: (h.get("year") or 0))  # 연도순으로 제시
         else:
-            hits = self.retriever.search(question, k=k, year=year)
+            hits = self.retriever.search(question, k=k, year=year,
+                                         rerank=runtime.get("rerank", False) if runtime else None)
         t_search = time.time() - t0
 
         sources = []
@@ -131,14 +153,15 @@ class AnswerEngine:
             return {"question": question, "answer": NOT_FOUND, "sources": [], "cited": [], "model": "",
                     "used_images": [], "unverified": [], "timing": {"search": round(t_search, 2), "generate": 0.0}}
 
-        context = "\n\n".join(f"{s['label']}\n{s['text'][:1800]}" for s in sources)
+        context_chars = runtime.get("context_chars", 1100) if runtime else CONTEXT_CHARS_PER_SOURCE
+        context = "\n\n".join(f"{s['label']}\n{s['text'][:context_chars]}" for s in sources)
         # 도표 이미지는 상위 3개 안에서 1위이거나 리랭커 점수가 아주 높을 때만 쓴다.
         # (무관한 도표도 0.8대 점수를 받는 경우가 있어 0.95 기준을 둔다)
         figs = [s for s in sources[:3] if s["figure_id"] and (s["n"] == 1 or s["score"] >= FIG_SCORE_MIN)]
-        figs = figs[:MAX_IMAGES] if use_vlm else []
+        figs = figs[:1 if runtime and runtime["vision"]["provider"] != "api" else MAX_IMAGES] if use_vlm else []
         user_text = f"[근거]\n{context}\n\n[질문]\n{question}"
         if figs:
-            model = VLM_MODEL
+            model = runtime["vision"]["model"] if runtime else VLM_MODEL
             content: list[dict] = []
             for s in figs:
                 hit = hits[s["n"] - 1]
@@ -148,11 +171,12 @@ class AnswerEngine:
             content.append({"type": "text", "text": user_text})
             messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": content}]
         else:
-            model = TREND_MODEL if trend else TEXT_MODEL
+            model = runtime["chat"]["model"] if runtime else TREND_MODEL if trend else TEXT_MODEL
             messages = [{"role": "system", "content": SYSTEM_PROMPT}, {"role": "user", "content": user_text}]
 
         t1 = time.time()
-        text = self._chat(model, messages)
+        route = runtime["vision" if figs else "chat"] if runtime else None
+        text = self._chat(model, messages, max_tokens=runtime.get("max_tokens", 1500) if runtime else int(os.getenv("RAG_MAX_TOKENS", "3000")), route=route)
         if NOT_FOUND in text and len(re.sub(r"\[\d+\]", "", text).strip()) <= len(NOT_FOUND) + 5:
             text = NOT_FOUND  # "[2] 제공된 자료에서…"처럼 근거 번호가 붙어 나오는 경우 정리
         cited = sorted({int(x) for x in re.findall(r"\[(\d+)\]", text) if 1 <= int(x) <= len(sources)})

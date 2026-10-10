@@ -1,0 +1,61 @@
+# scripts/docker.sh 로 쓰는 것을 권장한다. 호스트 uid/gid 를 자동으로 맞춰 준다.
+#
+#   ./scripts/docker.sh up -d app                      # Ubuntu 26.04 이미지, http://127.0.0.1:8000
+#   ./scripts/docker.sh --profile rocky up -d app-rocky # Rocky 9 이미지, http://127.0.0.1:8001
+#   ./scripts/docker.sh run --rm app python rag_index.py build
+#   ./scripts/docker.sh logs -f app
+#   ./scripts/docker.sh down
+#
+# compose 를 직접 쓸 때는 bind mount 쓰기 권한 때문에 uid/gid 를 넘겨야 한다:
+#   APP_UID=$(id -u) APP_GID=$(id -g) docker compose up -d app
+#
+# 주의: Qdrant 로컬 모드는 한 프로세스만 vectordb/ 를 열 수 있다.
+#       색인을 돌리기 전에 `./scripts/docker.sh stop app` 으로 서버를 먼저 내린다.
+
+x-common: &common
+  env_file: [.env]
+  # 호스트가 소유한 bind mount 에 쓰려면 호스트 uid 로 돌아야 한다.
+  # 기본값은 이미지에 만들어 둔 app 사용자(10001) — mount 없이 띄울 때를 위한 값이다.
+  user: "${APP_UID:-10001}:${APP_GID:-10001}"
+  environment:
+    TZ: Asia/Seoul
+  # .env 의 LLM_ENDPOINT 가 호스트에서 서빙 중인 모델을 가리킬 때 이 이름으로 접근한다.
+  # 예) LLM_ENDPOINT=http://host.docker.internal:8000/v1
+  extra_hosts: ["host.docker.internal:host-gateway"]
+  volumes:
+    # 수집 원본(수 GB), 데이터셋, 벡터DB, 평가 산출물은 모두 호스트에 둔다.
+    - ./data:/app/data
+    - ./dataset:/app/dataset
+    - ./vectordb:/app/vectordb
+    - ./eval:/app/eval
+  restart: unless-stopped
+  # Chromium 샌드박스가 요구하는 syscall 때문. --no-sandbox 로 끄는 것보다 안전하다.
+  security_opt: ["seccomp=unconfined"]
+  # Chromium 탭이 /dev/shm 을 쓴다. 기본 64MB 로는 큰 페이지에서 죽는다.
+  shm_size: 1gb
+
+services:
+  app:
+    <<: *common
+    build:
+      context: .
+      dockerfile: Dockerfile
+      args:
+        INSTALL_BROWSER: "1"
+        INSTALL_LIBREOFFICE: "0"
+    image: mndrag:ubuntu
+    # 기본은 로컬에서만 접근. 앱에 인증이 없으므로 외부에 열 때는 앞에 인증 프록시를 둔다.
+    ports: ["127.0.0.1:8000:8000"]
+
+  app-rocky:
+    <<: *common
+    profiles: ["rocky"]
+    build:
+      context: .
+      dockerfile: Dockerfile.rocky
+      args:
+        ROCKY_VERSION: "9"
+        INSTALL_BROWSER: "1"
+        INSTALL_LIBREOFFICE: "0"
+    image: mndrag:rocky
+    ports: ["127.0.0.1:8001:8000"]

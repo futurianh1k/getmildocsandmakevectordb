@@ -1,5 +1,17 @@
 # 국방부 정책자료집 수집·RAG 구축기
 
+웹의 **장비·모델** 탭에서 CPU·RAM·GPU 사용률, VRAM·온도·전력과 모델 서버 상태를 확인하고
+LLM·VLM·임베딩·OCR 모델을 선택한다. GPU 없는 장비는 API만 사용하며, 현재 2×4090에서는
+Ollama Qwen3-14B / Qwen3-VL-8B-Instruct / Qwen3-Embedding-4B를 실행한다.
+**OCR 실험** 탭에서 수집한 PDF 페이지를 VLM 또는 PaddleOCR GPU로 인식한다.
+설치·실행·DB 전환과 측정 기록은 [장비별 모델 운영](docs/model-control.md)을 참고한다.
+문서 수집 탭은 **최근 5개년**을 기본 범위로 제공하며, 올해 포함 시작·종료 연도와
+제외 건수를 표시한다. [최근 연도 수집 방법](docs/crawl-recent-years.md)을 참고한다.
+**VectorDB 관리** 탭에서 모델·데이터셋·해시·버전을 함께 관리하고 사용 버전을 선택한다.
+OCR 원문 비교와 작업·수집 기록의 검색·메모·복원은 [웹 기록 관리](docs/ui-history-and-versions.md)를 참고한다.
+현재까지의 작업, 장비·모델·데이터셋·DB 상태, 실측과 남은 작업은
+[통합 작업 내역 (2026-10-11)](docs/work-log-20261011.md)에 정리했다.
+
 ## v1.1 목록 탐색 개선
 
 국방부 정책자료집 목록에서 게시물이 첫 화면 DOM에 바로 잡히지 않는 경우를 대비해, **게시물 탐색 전에 목록 페이지를 점진적으로 아래로 스크롤한 뒤 링크를 수집**하도록 변경했다.
@@ -57,20 +69,28 @@ python -m playwright install chromium
 python app.py
 ```
 
-## Ubuntu/Linux 실행
+## Linux 실행 (Rocky Linux / Ubuntu)
 
 ```bash
-./run_linux.sh
+./scripts/setup-linux.sh     # OS 패키지 + venv(Python 3.11+) + Playwright Chromium
+./scripts/run.sh             # http://127.0.0.1:8000
 ```
 
-LibreOffice PDF 변환 기능이 필요하면 OS에 LibreOffice를 별도 설치한다.
+Docker로 실행하려면:
 
 ```bash
-sudo apt update
-sudo apt install -y libreoffice
+./scripts/docker.sh up -d app                        # Ubuntu 26.04 이미지, :8000
+./scripts/docker.sh --profile rocky up -d app-rocky  # Rocky Linux 9 이미지, :8001
 ```
 
-구형 `.hwp` 직접 텍스트 추출은 `hwp5txt`가 있을 때 동작한다. 없더라도 원본 다운로드는 정상 수행하며, LibreOffice가 해당 HWP를 열 수 있으면 변환된 PDF에서 텍스트를 추출한다.
+Rocky Linux 8의 기본 `python3`는 3.6이라 코드가 동작하지 않는다. `setup-linux.sh`가
+3.11 이상을 골라(없으면 `python3.12`를 설치해) `.venv`를 만든다.
+
+LibreOffice PDF 변환이 필요하면 `./scripts/setup-linux.sh --libreoffice`로 설치한다.
+구형 `.hwp` 직접 텍스트 추출은 `hwp5txt`가 있을 때 동작한다. 없더라도 원본 다운로드는 정상
+수행하며, LibreOffice가 해당 HWP를 열 수 있으면 변환된 PDF에서 텍스트를 추출한다.
+
+자세한 내용(검증 조합, 빌드 인자, 알려진 제약)은 [docs/environment-linux.md](docs/environment-linux.md)를 본다.
 
 ## 출력 구조
 
@@ -113,6 +133,11 @@ API Key는 실행 중 메모리에서만 사용하며 `job_config.json`에는 �
 ## RAG 데이터셋·질의응답 (v2)
 
 수집(`data/runs/`)과 데이터셋 생성을 분리했다. 모든 작업 폴더의 문서를 모아 하나의 데이터셋·색인을 만들고, 웹 UI의 **질의응답** 탭에서 질문한다.
+
+현재 2×RTX 4090 머신의 Furiosa/온프레미스 분리 구성과 실행 명령은
+[온프레미스 가이드](docs/on-premise.md)에 있다. 실제 19,048개 청크 구축 시간, 토큰 사용량,
+VLM OCR 및 앱 답변 검증은 [성능 기록](docs/performance-20261010.md)을 본다.
+아래 명령은 기본 `dataset/`·`vectordb/` 경로를 쓰는 기존 파이프라인이다.
 
 ```bat
 :: 1) 데이터셋: 문서 선별(본문/부록 있으면 '전체' 제외, 영문본 제외) → 목차 기반 청킹 → 표·도표 추출

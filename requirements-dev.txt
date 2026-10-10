@@ -1,0 +1,6 @@
+# 개발/테스트 전용. 운영 이미지에는 넣지 않는다.
+-r requirements.txt
+
+pytest==8.4.2
+# tests/e2e_mock.py 가 시험용 PDF를 만들 때 쓴다
+reportlab==4.4.4

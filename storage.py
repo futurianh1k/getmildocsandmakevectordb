@@ -13,6 +13,7 @@ from models import DocumentRecord
 INVALID_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 WHITESPACE_RE = re.compile(r"\s+")
 CSV_TEXT_LIMIT = 30_000
+_WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 
 def sanitize_filename(text: str, max_len: int = 150) -> str:
@@ -34,6 +35,51 @@ def unique_path(path: Path) -> Path:
         if not p.exists():
             return p
     raise RuntimeError("고유 파일명을 만들 수 없다.")
+
+
+def to_job_relative(path: Path, job_dir: Path) -> str:
+    """documents.jsonl/metadata.json에 저장할 경로. job_dir 기준 상대경로로 적어 두면
+    작업 폴더를 통째로 옮기거나(Windows → Linux, 호스트 ↔ 컨테이너 마운트 경로 변경) 경로가
+    깨지지 않는다. job_dir 밖의 경로는(원래 나올 수 없지만 방어적으로) 절대경로 그대로 둔다."""
+    try:
+        return str(path.resolve().relative_to(job_dir.resolve()))
+    except ValueError:
+        return str(path.resolve())
+
+
+def resolve_job_path(job_dir: Path, stored: str) -> Path:
+    """documents.jsonl/metadata.json에 적힌 경로를 현재 머신 기준으로 다시 계산한다.
+
+    새로 쓰는 경로는 job_dir 기준 상대경로다(to_job_relative). 이전 버전이 남긴 절대경로
+    (이 머신의 경로, 또는 다른 머신·Windows의 경로)도 다음 순서로 시도해 호환한다.
+    1) job_dir 기준 상대경로로 해석
+    2) 그대로 써서 존재하면 사용(같은 머신에 쓴 절대경로)
+    3) 경로 문자열에서 작업 폴더 이름(job_dir.name) 또는 'documents/' 뒤쪽만 잘라
+       현재 job_dir에 이어붙인다. 예: 'C:\\Users\\a\\project\\data\\runs\\JOBID\\documents\\x.pdf'나
+       '/home/old/project/data/runs/JOBID/documents/x.pdf'도, 데이터를 옮길 때 그 구조가
+       유지됐다면 찾아낸다. (Path는 POSIX에서 백슬래시를 구분자로 보지 않으므로 직접 문자열을 다룬다.)
+    못 찾으면 상대경로로 해석한 값을 그대로 반환한다. 존재하지 않을 수 있으며 호출부의
+    Path.exists() 검사가 걸러낸다.
+    """
+    if not stored:
+        return job_dir
+    is_win_abs = bool(_WIN_DRIVE_RE.match(stored))
+    is_posix_abs = stored.startswith("/")
+    if not (is_win_abs or is_posix_abs):
+        return job_dir / stored.replace("\\", "/")
+    if is_posix_abs:
+        direct = Path(stored)
+        if direct.exists():
+            return direct
+    norm = stored.replace("\\", "/")
+    for marker in (f"/{job_dir.name}/", "/documents/"):
+        idx = norm.rfind(marker)
+        if idx != -1:
+            tail = norm[idx + len(marker):]
+            if marker == "/documents/":
+                tail = "documents/" + tail
+            return job_dir / tail
+    return job_dir / Path(norm).name
 
 
 def sha256_file(path: Path) -> str:
@@ -107,7 +153,8 @@ def load_completed_urls(root: Path) -> set[str]:
             x = json.loads(line)
             if x.get("status") in {"OK", "PARTIAL"} and x.get("source_url"):
                 atts = x.get("attachments") or []
-                if atts and all(Path(a.get("local_path", "")).exists() for a in atts if a.get("local_path")):
+                if atts and all(resolve_job_path(root, a.get("local_path", "")).exists()
+                                 for a in atts if a.get("local_path")):
                     out.add(x["source_url"])
         except Exception:
             continue
