@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import csv
 import json
+import logging
 import os
 import re
 import shutil
@@ -12,11 +13,13 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Response
 from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
+import bm25_store
+import security
 from crawler import run_crawl
 from llm import test_llm
 from models import CrawlConfig, DEFAULT_LLM_API_KEY, DEFAULT_LLM_ENDPOINT, DEFAULT_LLM_MODEL
@@ -27,7 +30,9 @@ DEFAULT_RUN_ROOT.mkdir(parents=True, exist_ok=True)
 # 이전 버전 documents.csv는 원문 전체(수십만 자)를 한 칸에 담고 있어 기본 한도(131072)를 넘는다.
 csv.field_size_limit(2**31 - 1)
 
+logger = logging.getLogger(__name__)
 app = FastAPI(title="MND Policy Archive Builder", version="1.0.0")
+app.middleware("http")(security.auth_middleware)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 from model_api import router as model_router
 app.include_router(model_router)
@@ -211,6 +216,20 @@ async def index():
     return (BASE_DIR / "static" / "index.html").read_text(encoding="utf-8")
 
 
+class LoginRequest(BaseModel):
+    token: str = Field("", max_length=512)
+
+
+@app.post("/api/auth/login")
+async def login(req: LoginRequest, response: Response):
+    """토큰이 맞으면 HttpOnly 쿠키를 심어 <img>·다운로드 링크도 인증되게 한다."""
+    if security.configured_token():
+        if not security.token_matches(req.token):
+            raise HTTPException(401, "토큰이 올바르지 않습니다.")
+        response.set_cookie(security.COOKIE_NAME, req.token, httponly=True, samesite="strict", max_age=86400 * 7)
+    return {"ok": True, "auth_required": bool(security.configured_token())}
+
+
 @app.get("/health")
 async def health():
     return {"ok": True, "service": "mnd-policy-archive"}
@@ -227,6 +246,13 @@ async def start_job(req: StartRequest):
             raise HTTPException(400, str(exc)) from exc
         values.update(llm_endpoint=route["endpoint"], llm_model=route["model"],
                       llm_api_key=route["api_key"], llm_provider=route["provider"])
+    try:
+        security.validate_start_url(req.start_url)
+        output_root = security.resolve_output_root(req.output_root, BASE_DIR / "data")
+        if req.use_llm and not req.use_selected_model:
+            security.validate_llm_endpoint(req.llm_endpoint, await asyncio.to_thread(security.allowed_llm_endpoints))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     cfg = CrawlConfig(**values)
     if cfg.chunk_overlap >= cfg.chunk_size:
         raise HTTPException(400, "chunk_overlap은 chunk_size보다 작아야 한다.")
@@ -234,8 +260,7 @@ async def start_job(req: StartRequest):
         raise HTTPException(400, "LLM 사용 시 endpoint와 model이 필요하다.")
 
     job_id = datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid.uuid4().hex[:6]
-    root = Path(cfg.output_root).expanduser().resolve()
-    job_dir = root / job_id
+    job_dir = output_root / job_id
     job_dir.mkdir(parents=True, exist_ok=True)
     (job_dir / "job_config.json").write_text(json.dumps(cfg.public_dict(), ensure_ascii=False, indent=2), encoding="utf-8")
     job = Job(job_id, cfg, job_dir)
@@ -341,6 +366,10 @@ async def archive_job(job_id: str):
 @app.post("/api/llm/test")
 async def llm_test(req: LLMTestRequest):
     endpoint = req.endpoint or DEFAULT_LLM_ENDPOINT
+    try:
+        security.validate_llm_endpoint(endpoint, await asyncio.to_thread(security.allowed_llm_endpoints))
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
     # .env의 API 키는 .env가 가리키는 엔드포인트에만 쓴다. 다른 엔드포인트를 요청했는데
     # 키를 비웠다면 그 키를 보내지 않는다 — 그러지 않으면 공격자가 endpoint만 자기 서버로
     # 바꿔 보내서 서버가 가진 진짜 LLM_API_KEY를 Authorization 헤더로 받아갈 수 있다(SSRF).
@@ -381,7 +410,7 @@ def _get_engine():
     global _engine
     with _engine_lock:
         if _engine is None:
-            if not (RAG_DB_DIR / "qdrant").exists() or not (RAG_DB_DIR / "bm25.pkl").exists():
+            if not (RAG_DB_DIR / "qdrant").exists() or not bm25_store.exists(RAG_DB_DIR):
                 raise HTTPException(503, "검색 색인이 없다. dataset_builder.py → rag_index.py build 를 먼저 실행한다.")
             from rag_answer import AnswerEngine
             _engine = AnswerEngine(RAG_DB_DIR)
@@ -440,8 +469,9 @@ async def ask(req: AskRequest):
         raise
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
-    except Exception as e:
-        raise HTTPException(502, f"답변 생성 실패: {e!r}")
+    except Exception:
+        logger.exception("질의응답 처리 실패")
+        raise HTTPException(502, "답변 생성에 실패했습니다. 모델 서버 상태를 확인하세요.")
     for s in res["sources"]:
         s["image_url"] = f"/api/figures/{s['figure_id']}" if s.get("figure_id") else ""
     return res
@@ -489,4 +519,6 @@ async def rag_status():
 
 if __name__ == "__main__":
     import uvicorn
-    uvicorn.run("app:app", host="0.0.0.0", port=8000, reload=False)
+    host = os.getenv("HOST", "127.0.0.1")
+    security.check_bind(host)
+    uvicorn.run("app:app", host=host, port=int(os.getenv("PORT", "8000")), reload=False)

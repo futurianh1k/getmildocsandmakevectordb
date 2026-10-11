@@ -18,6 +18,7 @@ Windows 개발 이후 로컬 Linux의 2×RTX 4090에서 OCR 비교와 14B LLM·8
 | [model-control.md](model-control.md) | 장비 자동 감지, API/온프레미스 전환, 웹 모델 선택, 14B/8B/4B Ollama 운영 |
 | [model-control-performance.md](model-control-performance.md) | 4B 19,048청크 색인, 14B 답변·8B Instruct OCR, GPU·브라우저 실측 |
 | [crawl-recent-years.md](crawl-recent-years.md) | 최근 5개년(2022~2026) 웹 수집, 연도 필터·제외 목록·실행 기록 |
+| [security-hardening-20261011.md](security-hardening-20261011.md) | 코드 리뷰 결과, 개발 계획, 1단계 보안 하드닝(인증·경로·URL·엔드포인트·BM25) |
 | [ui-history-and-versions.md](ui-history-and-versions.md) | OCR 원문 비교, 작업·수집 기록 관리, 모델·데이터셋별 VectorDB 버전·복원 |
 
 ## 한눈에 보는 현재 상태 (2026-10-11 기준)
@@ -30,7 +31,7 @@ Windows 개발 이후 로컬 Linux의 2×RTX 4090에서 OCR 비교와 14B LLM·8
   - 새 데이터셋에는 완료된 OCR 캐시 전체를 읽어 OCR 기반 본문 청크 5,662개를 반영했다. 남은 OCR을 마친 뒤 다시 생성·색인한다.
 - **질의응답·UI**: 장비·모델 탭에서 API/자동/온프레미스 전환. Qwen3-14B 텍스트 답변, Qwen3-VL-8B-Instruct 표 이미지 답변과 Paddle GPU OCR을 검증했다. 실행은 [model-control.md](model-control.md)를 따른다.
 - **웹 관리**: OCR 원문 비교, 모델·데이터셋별 VectorDB 버전 생성·복원, 작업·수집 기록 검색·메모·재시작 복원을 지원한다. 관리 기능은 실제 Chromium과 GPU OCR로 검증했다.
-- **접근·테스트**: 같은 Tailscale 네트워크에서 `http://100.98.199.102:8000`; 최종 단위·API 테스트 **69 passed**.
+- **접근·테스트**: 같은 Tailscale 네트워크에서 `http://100.98.199.102:8000`; 최종 단위·API 테스트 **100 passed**(보안 하드닝 포함). 외부에 열 때는 `APP_API_TOKEN` 설정([보안](security-hardening-20261011.md)).
 - **평가**: 이전 2022 국방백서 평가의 검색 R@5 0.987, R@1 0.873은 새 전체 데이터셋의 재평가 결과가 아니다.
 
 ## 빠른 실행

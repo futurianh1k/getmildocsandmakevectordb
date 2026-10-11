@@ -16,7 +16,6 @@ import asyncio
 import hashlib
 import json
 import os
-import pickle
 import re
 import time
 import uuid
@@ -29,6 +28,7 @@ from kiwipiepy import Kiwi
 from qdrant_client import QdrantClient, models as qm
 from rank_bm25 import BM25Okapi
 
+import bm25_store
 from models import DEFAULT_LLM_API_KEY, DEFAULT_LLM_ENDPOINT
 from performance import StageTimer, UsageMetrics, public_endpoint, write_json
 
@@ -244,10 +244,7 @@ def build_index(dataset_dir: Path, db_dir: Path, client: FuriosaClient | None = 
         metadata_seconds = time.perf_counter() - t0
         t0 = time.perf_counter()
         corpus = [tokenize(f"{c.get('title', '')} {c.get('section_path', '')} {c['text']}") for c in chunks]
-        tmp = db_dir / "bm25.pkl.tmp"
-        with tmp.open("wb") as f:
-            pickle.dump({"chunk_ids": [c["chunk_id"] for c in chunks], "corpus": corpus}, f)
-        tmp.replace(db_dir / "bm25.pkl")
+        bm25_store.save(db_dir, [c["chunk_id"] for c in chunks], corpus)
         stats = {"chunks": len(chunks), "embedded": len(todo), "metadata_updated": len(metadata), "deleted": len(stale),
                  "points": qd.count(COLLECTION).count, "dimension": dim, "embedding": identity,
                  "embedding_seconds": embedding_seconds, "metadata_seconds": metadata_seconds,
@@ -278,8 +275,7 @@ class Retriever:
         elif self.client.embedding_model != EMBED_MODEL or self.client.embed_base != DEFAULT_LLM_ENDPOINT.rstrip("/"):
             raise ValueError("Legacy DB cannot be queried with a different embedding model.")
         self.qd = QdrantClient(path=str(db_dir / "qdrant"))
-        with (db_dir / "bm25.pkl").open("rb") as f:
-            data = pickle.load(f)
+        data = bm25_store.load(db_dir)
         self.bm25_ids: list[str] = data["chunk_ids"]
         self.bm25 = BM25Okapi(data["corpus"])
 

@@ -11,6 +11,7 @@ Ollama Qwen3-14B / Qwen3-VL-8B-Instruct / Qwen3-Embedding-4B를 실행한다.
 OCR 원문 비교와 작업·수집 기록의 검색·메모·복원은 [웹 기록 관리](docs/ui-history-and-versions.md)를 참고한다.
 현재까지의 작업, 장비·모델·데이터셋·DB 상태, 실측과 남은 작업은
 [통합 작업 내역 (2026-10-11)](docs/work-log-20261011.md)에 정리했다.
+코드 리뷰, 개발 계획, 보안 설정(`APP_API_TOKEN` 등)은 [보안 하드닝](docs/security-hardening-20261011.md)을 참고한다.
 
 ## v1.1 목록 탐색 개선
 

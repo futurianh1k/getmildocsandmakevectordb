@@ -53,7 +53,7 @@ dataset/chunks.jsonl, dataset/figures.jsonl
 dataset/chunks.jsonl (최종)
   │  rag_index.py build  Qwen3-Embedding-8B → Qdrant(로컬) / Kiwi 형태소 → BM25
   ▼
-vectordb/qdrant, vectordb/bm25.pkl
+vectordb/qdrant, vectordb/bm25.json (기존 bm25.pkl은 데이터 전용 로더로 읽는다)
   │  rag_answer.py       하이브리드 검색 → Qwen3-Reranker → 답변 생성(EXAONE / gpt-oss / Qwen3-VL)
   ▼
 app.py  /api/ask, /api/figures/<id>, /api/rag/status  →  static/ (질의응답 탭)

@@ -127,8 +127,9 @@ def test_llm_test_endpoint_drops_key_for_custom_endpoint(monkeypatch):
         return {"ok": True, "message": "stub"}
 
     monkeypatch.setattr(app_mod, "test_llm", fake_test_llm)
+    monkeypatch.setenv("ALLOWED_LLM_ENDPOINTS", "http://self-hosted.internal/v1")
     client = TestClient(app_mod.app)
-    r = client.post("/api/llm/test", json={"endpoint": "http://attacker.example/v1", "model": "m"})
+    r = client.post("/api/llm/test", json={"endpoint": "http://self-hosted.internal/v1", "model": "m"})
     assert r.status_code == 200
     assert captured["api_key"] == ""
 

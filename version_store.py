@@ -9,6 +9,7 @@ import threading
 import uuid
 from pathlib import Path
 
+import bm25_store
 from performance import public_endpoint, utc_now, write_json
 
 
@@ -109,7 +110,7 @@ class VersionStore:
                 value.update(dimension=metadata.get("dimension"), points=metadata.get("stats", {}).get("points", 0),
                              stats=metadata.get("stats", {}), active=value["id"] in state["active"].values())
                 recorded_embedding = metadata.get("embedding", {})
-                if value["status"] == "ready" and (not metadata or not (Path(value["path"]) / "bm25.pkl").exists()
+                if value["status"] == "ready" and (not metadata or not bm25_store.exists(Path(value["path"]))
                                                        or not (Path(value["path"]) / "qdrant").is_dir()):
                     value["status"] = "missing"
                 if metadata and ({**recorded_embedding, "provider": recorded_embedding.get("provider", "openai")}
@@ -195,7 +196,7 @@ class VersionStore:
             metadata = read_json(Path(version["path"]) / "index_metadata.json")
             if metadata.get("dataset_sha256") != version["dataset"].get("sha256"):
                 raise ValueError("DB와 데이터셋 버전의 해시가 다릅니다.")
-            if not (Path(version["path"]) / "bm25.pkl").exists() or not (Path(version["path"]) / "qdrant").is_dir():
+            if not bm25_store.exists(Path(version["path"])) or not (Path(version["path"]) / "qdrant").is_dir():
                 raise ValueError("DB 색인 파일이 없습니다.")
             state = self._load()
             state["active"][self.route_key(route)] = identifier
