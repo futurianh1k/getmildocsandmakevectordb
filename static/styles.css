@@ -16,6 +16,18 @@ select,textarea{padding:10px 11px;border:1px solid #cbd3dc;border-radius:8px;fon
 .askRow{display:flex;gap:12px;align-items:flex-end}.askRow textarea{flex:1;resize:vertical;min-height:52px;font-size:15px}.askSide{display:flex;gap:10px;align-items:flex-end}.askSide button{height:44px;white-space:nowrap}
 .examples{display:flex;flex-wrap:wrap;gap:8px;margin-top:12px}.chip{background:#eef3ff;color:#1f4fd1;font-weight:500;font-size:13px;padding:7px 12px;border-radius:999px}.chip:hover{background:#dfe8ff}
 .answerMeta{font-size:12px;color:#687386;margin-bottom:10px}
+.answerHead{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.answerTools{display:flex;gap:14px;white-space:nowrap}
+/* 마크다운으로 그린 답변(보고서) */
+.answer.md{white-space:normal}.answer.md>*:first-child{margin-top:0}.answer.md>*:last-child{margin-bottom:0}
+.answer.md h1,.answer.md h2{font-size:21px;line-height:1.4;margin:0 0 14px;padding-bottom:10px;border-bottom:1px solid #e5e7eb;color:#18212f}
+.answer.md h3{font-size:16.5px;margin:26px 0 8px;color:#18212f}.answer.md h4,.answer.md h5,.answer.md h6{font-size:15px;margin:18px 0 6px;color:#3a4654}
+.answer.md p{color:#18212f;margin:0 0 12px}.answer.md ul,.answer.md ol{margin:0 0 12px;padding-left:22px}.answer.md li{margin:4px 0}.answer.md li>p{margin:0}
+.answer.md strong{font-weight:700}.answer.md hr{border:0;border-top:1px solid #e5e7eb;margin:20px 0}
+.answer.md blockquote{margin:0 0 12px;padding:8px 14px;border-left:3px solid #b9cbff;background:#f7f9ff;color:#344054}.answer.md blockquote p{margin:0}
+.answer.md code{background:#f1f4f8;border-radius:4px;padding:1px 5px;font-size:.9em}.answer.md pre{height:auto;max-height:360px;margin:0 0 12px}.answer.md pre code{background:none;padding:0}
+.answerTable{overflow-x:auto;margin:0 0 14px}.answer.md table{width:auto;min-width:50%;font-size:14px;line-height:1.5;border:1px solid #dde2e7}
+.answer.md th,.answer.md td{border:1px solid #e5e7eb;padding:7px 12px}.answer.md th{position:static;background:#f4f6f8;font-weight:700;white-space:nowrap}
+@media print{.tabs,.askRow,.examples,.answerTools,header,#ragStatus,#activeModels{display:none}.card{border:0;box-shadow:none;padding:0}}
 .answer{font-size:16px;line-height:1.75;white-space:pre-wrap;color:#18212f}.answer.pending{color:#687386}.answer .cite{display:inline-block;min-width:18px;padding:0 5px;margin:0 1px;border-radius:5px;background:#e3ebff;color:#1f4fd1;font-size:12px;font-weight:700;line-height:18px;text-align:center;text-decoration:none;vertical-align:2px}
 h3{font-size:14px;margin:22px 0 10px;color:#3a4654}
 .sources{list-style:none;padding:0;margin:0;display:grid;gap:10px}.sources li{border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;background:#fbfcfd}.sources li.cited{border-color:#b9cbff;background:#f7f9ff}.sources li.flash{animation:flash 1.2s ease}
@@ -26,7 +38,10 @@ h3{font-size:14px;margin:22px 0 10px;color:#3a4654}
 .srcText{font-size:13px;line-height:1.6;color:#344054;white-space:pre-wrap;flex:1;min-width:0}.srcFoot{display:flex;gap:14px;margin:6px 0 0 28px;font-size:12px}.srcFoot a{color:#1f5eff}
 button.link{background:none;color:#1f5eff;padding:0;font-weight:600;font-size:12px}
 @media(max-width:800px){.askRow{flex-direction:column;align-items:stretch}.askSide{justify-content:space-between}.srcBody{flex-direction:column}.srcBody img{max-width:100%}.srcPath,.srcBody,.srcFoot{margin-left:0}}
-.verifyWarn{margin-top:12px;padding:10px 12px;border-radius:8px;background:#fffaeb;border:1px solid #fedf89;color:#93370d;font-size:13px}
+/* 관리자 설정 */
+#ragSettingsFields h3{margin:24px 0 12px;padding-bottom:6px;border-bottom:1px solid #e5e7eb}#ragSettingsFields .hint{font-weight:400;color:#687386;line-height:1.5}#ragSettingsFields .check{flex-wrap:wrap}#ragSettingsFields .check .hint{flex-basis:100%}
+.settingsActions{margin-top:22px}.budgetRow{font-size:13px;line-height:1.6;margin:8px 0;color:#344054}.budgetRow.error{color:#b42318}
+.verifyWarn ul{margin:4px 0;padding-left:20px}.verifyWarn{margin-top:12px;padding:10px 12px;border-radius:8px;background:#fffaeb;border:1px solid #fedf89;color:#93370d;font-size:13px}
 /* 장비 상태와 모델 선택 */
 .hardwareStrip{display:flex;flex-wrap:wrap;gap:8px;font-size:12px;margin-top:14px}.hardwareStrip span{padding:6px 10px;background:#e9eef5;border-radius:6px}.hardwareStrip .gpuOnline{background:#eaf8ef;color:#166534}
 .sectionHead{display:flex;align-items:center;justify-content:space-between;gap:12px}.sectionHead h2{margin:0}.sectionHead button{padding:8px 12px;font-size:12px}
@@ -38,3 +53,14 @@ button.link{background:none;color:#1f5eff;padding:0;font-weight:600;font-size:12
 .ocrComparison{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:20px;align-items:start}.ocrComparison>div{min-width:0}.originalPage{display:block;width:100%;height:auto;border:1px solid #dbe3ef;background:white;margin:12px 0}.ocrComparison pre{max-height:900px;overflow-wrap:anywhere}.ocrComparison h3{margin:8px 0}.ocrPage{padding:12px 0;border-bottom:1px solid #e5e7eb}#ocrPreviewImage{max-width:650px;margin-left:auto;margin-right:auto}
 .historyFilters{display:flex;gap:12px;flex-wrap:wrap;margin:16px 0}.historyFilters label:first-child{flex:1;min-width:180px}.historyEditor{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;margin-top:16px;padding:16px;background:#f8fafc;border-radius:8px}.historyEditor button{justify-self:start}.recordFacts{display:grid;grid-template-columns:160px minmax(0,1fr);gap:8px;font-size:13px}.recordFacts dt{color:#687386}.recordFacts dd{margin:0;overflow-wrap:anywhere}.jobRow button{margin:8px 8px 0 0;padding:8px 12px}.jobRow pre{overflow-wrap:anywhere}.jobRow p{overflow-wrap:anywhere}#taskDetail,#vectorDetail,#crawlHistoryDetail{margin-top:16px;border-top:1px solid #e5e7eb;padding-top:12px}details pre{overflow-wrap:anywhere}input,select,textarea{max-width:100%;min-width:0}
 @media(max-width:800px){.ocrComparison{grid-template-columns:1fr}.recordFacts{grid-template-columns:1fr}.recordFacts dd{margin-bottom:8px}.sectionHead,.controls{flex-wrap:wrap}.historyFilters{flex-direction:column}}
+/* 대화 기록 */
+.turnRow{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:4px 12px;padding:12px 14px;border:1px solid #e5e7eb;border-radius:10px;margin:8px 0;background:#fbfcfd;cursor:pointer;text-align:left;width:100%;color:inherit;font-weight:400}
+.turnRow:hover,.turnRow.open{border-color:#b9cbff;background:#f7f9ff}.turnRow b{font-size:14px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}.turnRow .hint{margin:0;grid-column:1/-1}
+.badge.answered{background:#ecfdf3;color:#067647}.badge.not_found{background:#fff4e5;color:#b54708}.badge.error{background:#fef3f2;color:#b42318}
+.historyPager{align-items:center;margin-top:12px}.turnQuestion{font-size:17px;font-weight:700;margin:0 0 6px}.turnSources{margin-top:8px}
+/* 답변 평가와 평가 탭 */
+.feedback{margin-top:16px;padding:12px 14px;border:1px solid #e5e7eb;border-radius:10px;background:#fbfcfd}.feedback .actions{align-items:center;flex-wrap:wrap}.feedbackAsk{font-size:13px;font-weight:600;color:#344054}
+.feedback button.chosen{background:#1f5eff;color:white;border-color:#1f5eff}.feedbackMore{display:grid;gap:10px;margin-top:12px}.feedbackMore textarea,.feedbackMore input{width:100%}
+.evalResult{border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;margin:8px 0;background:#fbfcfd}.evalResult summary{cursor:pointer}.evalResult summary b{margin-left:8px;font-size:14px}.evalResult summary .hint{margin:6px 0 0}
+.evalResult[open]{background:white}.evalResult .ocrComparison{margin-top:14px}.jobRow.open{border-color:#b9cbff;background:#f7f9ff}
+

@@ -1,11 +1,13 @@
-"""텍스트 층이 없는 스캔 PDF 페이지를 Qwen3-VL로 OCR해 페이지별 Markdown으로 저장한다.
+"""텍스트 층이 없거나 깨진 PDF 페이지를 Qwen3-VL로 OCR해 페이지별 Markdown으로 저장한다.
 
-- 대상: dataset_builder가 고르는 파일 중 글자가 거의 없는 페이지(30자 미만)가 절반 이상인 파일
+- 대상(--kind scanned, 기본): dataset_builder가 고르는 파일 중 글자가 거의 없는 페이지(30자 미만)가 절반 이상인 파일
+- 대상(--kind garbled): 글자층은 있지만 글꼴 문제로 글자가 깨져 뽑히는 페이지. 그 페이지만 OCR하고,
+  dataset_builder는 나머지 페이지에 PDF 글자를 그대로 쓴다(meta.json 의 "mode": "pages").
 - 출력: dataset/ocr/<파일 sha256 앞 16자>/p0001.md ... (이미 있는 페이지는 건너뛰므로 중단 후 이어서 실행 가능)
 - 1960년대 국한문 혼용 문서에서 VLM이 한국어 조사 자리에 일본어 가나(の·が·を…)를 쓰는 오류가 있어 자동으로 바로잡는다.
 - dataset_builder.py가 다음 빌드 때 이 Markdown으로 장·절·항 구조와 표 청크를 만든다.
 
-사용: python ocr_scanned.py [--concurrency 8] [--files 1967] [--limit 20]
+사용: python ocr_scanned.py [--concurrency 8] [--files 1967] [--limit 20] [--kind scanned|garbled|all]
 로컬 GPU: --endpoint http://127.0.0.1:8100/v1 --endpoint http://127.0.0.1:8101/v1
            --model Qwen/Qwen3-VL-8B-Instruct --concurrency 2
 환경변수: OCR_ENDPOINTS(쉼표 구분), OCR_MODEL, OCR_API_KEY. RAG의 LLM 설정과 별개다.
@@ -28,10 +30,14 @@ import pymupdf
 
 from dataset_builder import load_documents, select_files
 from models import DEFAULT_LLM_API_KEY, DEFAULT_LLM_ENDPOINT
+from text_quality import garbled_ratio
 
 VLM_MODEL = "furiosa-ai/Qwen3-VL-32B-Instruct"
 DPI = 150
 TEXT_MIN_CHARS = 30
+# 쪽의 글자 가운데 깨진 글자가 이 비율을 넘으면 그 쪽을 OCR 한다. 조금 섞인 쪽은 PDF 글자가 더 정확하다.
+GARBLED_PAGE_RATIO = 0.05
+KINDS = {"scanned": ("file",), "garbled": ("pages",), "all": ("file", "pages")}
 OCR_DIR = Path("dataset/ocr")
 
 PROMPT = """이 이미지는 스캔한 국방 정책 문서의 한 페이지다. 페이지의 글자를 빠짐없이 그대로 옮긴다.
@@ -65,20 +71,35 @@ def is_scanned_file(doc) -> bool:
     return len(doc) > 0 and len(scanned_pages(doc)) >= len(doc) * 0.5
 
 
+def garbled_pages(doc) -> list[int]:
+    """글자층이 깨진 페이지 번호(1부터)."""
+    return [i + 1 for i, p in enumerate(doc) if garbled_ratio(p.get_text()) >= GARBLED_PAGE_RATIO]
+
+
+def classify(doc) -> tuple[str, list[int]] | None:
+    """OCR 방식과 대상 쪽. ("file", 쪽들): 스캔 문서라 파일 전체를 OCR 결과로 대체한다.
+    ("pages", 쪽들): 일부 쪽만 깨져 그 쪽만 OCR 한다. None: OCR 이 필요 없다."""
+    if is_scanned_file(doc):
+        return "file", scanned_pages(doc)
+    pages = garbled_pages(doc)
+    return ("pages", pages) if pages else None
+
+
 def ocr_key(f: dict) -> str:
     return (f.get("sha256") or "")[:16] or re.sub(r"\W", "_", f["name"])[:40]
 
 
-def find_targets(runs: Path, name_filter: str = "") -> list[dict]:
+def find_targets(runs: Path, name_filter: str = "", kinds: tuple[str, ...] = ("file",)) -> list[dict]:
     out = []
     for d in load_documents(runs):
         for f in select_files(d, include_en=False):
             if name_filter and name_filter not in f["name"]:
                 continue
             with pymupdf.open(f["path"]) as doc:
-                if is_scanned_file(doc):
+                found = classify(doc)
+                if found and found[0] in kinds:
                     out.append({"title": d.get("title", ""), "name": f["name"], "path": str(f["path"]),
-                                "key": ocr_key(f), "pages": scanned_pages(doc), "n_pages": len(doc)})
+                                "key": ocr_key(f), "pages": found[1], "n_pages": len(doc), "mode": found[0]})
     return out
 
 
@@ -130,13 +151,13 @@ def _headers(endpoint: str, api_key: str | None) -> dict[str, str]:
 async def run(runs: Path, concurrency: int, name_filter: str, limit: int, *,
               endpoints: list[str] | None = None, model: str | None = None,
               ocr_dir: Path | None = None, dpi: int = DPI, max_tokens: int = 6000,
-              api_key: str | None = None) -> dict:
+              api_key: str | None = None, kinds: tuple[str, ...] = ("file",)) -> dict:
     if concurrency < 1 or dpi < 1 or max_tokens < 1 or limit < 0:
         raise ValueError("concurrency/dpi/max_tokens는 양수, limit는 0 이상이어야 한다.")
     endpoints = _endpoints(endpoints)
     model = model or os.getenv("OCR_MODEL") or VLM_MODEL
     ocr_dir = ocr_dir if ocr_dir is not None else OCR_DIR
-    targets = find_targets(runs, name_filter)
+    targets = find_targets(runs, name_filter, kinds)
     jobs = []
     for t in targets:
         out = ocr_dir / t["key"]
@@ -150,7 +171,7 @@ async def run(runs: Path, concurrency: int, name_filter: str, limit: int, *,
     if limit:
         jobs = jobs[:limit]
     total_pages = sum(len(t["pages"]) for t in targets)
-    print(f"스캔 파일 {len(targets)}개, OCR 대상 {total_pages}페이지, 이번 처리 {len(jobs)}페이지", flush=True)
+    print(f"대상 파일 {len(targets)}개, OCR 대상 {total_pages}페이지, 이번 처리 {len(jobs)}페이지", flush=True)
     print(f"OCR 모델: {model}, 서버 {len(endpoints)}개, 총 동시 처리 {concurrency}개", flush=True)
     if concurrency < len(endpoints):
         print("  주의: 모든 서버를 쓰려면 --concurrency를 서버 수 이상으로 설정한다.", flush=True)
@@ -205,10 +226,12 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=OCR_DIR, help="OCR 캐시 폴더. 품질 비교는 별도 폴더 사용")
     ap.add_argument("--dpi", type=int, default=DPI, help="PDF 렌더링 DPI (기본: 150)")
     ap.add_argument("--max-tokens", type=int, default=6000, help="페이지당 최대 출력 토큰")
+    ap.add_argument("--kind", choices=sorted(KINDS), default="scanned",
+                    help="scanned: 글자층 없는 스캔 문서(기본), garbled: 글자층이 깨진 쪽, all: 둘 다")
     a = ap.parse_args()
     print(json.dumps(asyncio.run(run(Path(a.runs), a.concurrency, a.files, a.limit,
                                     endpoints=a.endpoint, model=a.model, ocr_dir=a.out,
-                                    dpi=a.dpi, max_tokens=a.max_tokens)), ensure_ascii=False))
+                                    dpi=a.dpi, max_tokens=a.max_tokens, kinds=KINDS[a.kind])), ensure_ascii=False))
 
 
 if __name__ == "__main__":

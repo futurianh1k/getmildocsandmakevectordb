@@ -13,6 +13,8 @@ from models import DocumentRecord
 INVALID_FS_CHARS = re.compile(r'[<>:"/\\|?*\x00-\x1f]')
 WHITESPACE_RE = re.compile(r"\s+")
 CSV_TEXT_LIMIT = 30_000
+# 무엇을 가리키는지 알 수 없는 첨부 링크 이름. 파일 이름·개정판 판정의 근거로 쓰지 않는다.
+GENERIC_LABELS = frozenset({"pdf", "pdf 다운로드", "hwp", "hwp 다운로드", "다운로드", "첨부파일", "원문", "파일", "새창", "새 창"})
 _WIN_DRIVE_RE = re.compile(r"^[A-Za-z]:[\\/]")
 
 

@@ -18,11 +18,22 @@ from performance import write_json
 ROOT = Path(__file__).resolve().parent
 ROLES = ("chat", "vision", "embedding", "ocr")
 API_DEFAULTS = {"chat": "api:exaone", "vision": "api:qwen-vl", "embedding": "api:embedding", "ocr": "api:qwen-vl"}
+# 리랭커는 네 역할과 달리 끌 수 있다. 설정의 "rerank"는 아래 모델 id 중 하나이거나 ""(사용 안 함)이다.
+API_RERANK, LOCAL_RERANK = "api:reranker", "local:reranker"
+# 프로젝트가 직접 띄우는 OpenAI 호환 서버. /v1/models 로 준비 상태를 확인한다.
+PROBED_PROVIDERS = frozenset({"vllm", "transformers"})
 _capability_cache: dict[str, list[str]] = {}
 
 
 def remote_model(model: dict) -> bool:
     return bool(model.get("remote_model") or model.get("remote_host") or model.get("name", "").removesuffix(":latest").endswith("-cloud"))
+
+
+def normalize_rerank(value) -> str:
+    """이전 설정 파일과 화면은 불리언을 썼다: true 는 API 리랭커, false 는 사용 안 함."""
+    if value is True:
+        return API_RERANK
+    return value if isinstance(value, str) else ""
 
 
 def ollama_servers() -> dict:
@@ -51,6 +62,12 @@ def base_catalog() -> list[dict]:
         endpoint = os.getenv(key_role + "_ENDPOINT") or DEFAULT_LLM_ENDPOINT
         entries.append({"id": "api:" + slug, "label": label, "model": model, "roles": roles,
                         "provider": "api", "endpoint": endpoint.rstrip("/"), "key_role": key_role, "min_gpu_mib": 0})
+    entries.append({"id": API_RERANK, "label": "Qwen3 Reranker 8B", "model": "furiosa-ai/Qwen3-Reranker-8B",
+                    "roles": ["rerank"], "provider": "api", "key_role": "RERANK", "min_gpu_mib": 0,
+                    "endpoint": (os.getenv("RERANK_ENDPOINT") or DEFAULT_LLM_ENDPOINT).rstrip("/")})
+    entries.append({"id": LOCAL_RERANK, "label": "Qwen3 Reranker 0.6B", "roles": ["rerank"], "provider": "transformers",
+                    "model": os.getenv("LOCAL_RERANK_MODEL") or "Qwen/Qwen3-Reranker-0.6B", "min_gpu_mib": 3000,
+                    "endpoint": (os.getenv("LOCAL_RERANK_ENDPOINT") or "http://127.0.0.1:8410/v1").rstrip("/")})
     for server, endpoint in ollama_servers().items():
         models = [("qwen3:4b", ["chat"], 6000), ("qwen3:8b", ["chat"], 10000),
                   ("qwen3:14b", ["chat"], 16000), ("qwen3:32b", ["chat"], 23000),
@@ -154,14 +171,17 @@ class ModelControl:
                     entry.update(ready=server["online"] and entry.get("downloaded", False),
                                  status="downloaded" if entry.get("downloaded") else "download_required" if server["online"] else "server_offline")
                     entry["loaded"] = next((m for m in server["loaded"] if m.get("name") == entry["model"]), None)
-                elif entry["provider"] == "vllm":
+                elif entry["provider"] in PROBED_PROVIDERS:
                     try:
-                        r = httpx.get(entry["endpoint"] + "/models", timeout=2, headers={"Authorization": f"Bearer {os.getenv('LOCAL_API_KEY','')}"})
+                        # 키가 없을 때 "Bearer " 만 보내면 잘못된 헤더라 요청 자체가 실패한다.
+                        local_key = os.getenv("LOCAL_API_KEY", "")
+                        r = httpx.get(entry["endpoint"] + "/models", timeout=2,
+                                      headers={"Authorization": f"Bearer {local_key}"} if local_key else {})
                         entry["ready"] = r.is_success and any(m.get("id") == entry["model"] for m in r.json().get("data", []))
                     except (httpx.HTTPError, ValueError):
                         entry["ready"] = False
                     entry["status"] = "ready" if entry["ready"] else "server_offline"
-                    servers.append({"name": entry["id"], "provider": "vllm", "endpoint": entry["endpoint"],
+                    servers.append({"name": entry["id"], "provider": entry["provider"], "endpoint": entry["endpoint"],
                                     "online": entry["ready"], "models": [{"name": entry["model"]}], "loaded": []})
                 else:
                     entry.update(ready=True, status="installed")
@@ -187,14 +207,40 @@ class ModelControl:
                 role_capacity = next(g["memory_total_mib"] or 0 for g in host["gpu"]["devices"] if g["index"] == assigned)
                 if role_capacity < known[chosen]["min_gpu_mib"]:
                     choices[role] = API_DEFAULTS[role]
-        return {"version": 1, "mode": "auto", "choices": choices, "rerank": False}
+        return {"version": 1, "mode": "auto", "choices": choices, "rerank": ""}
 
     def settings(self, host=None) -> dict:
         host = host or inventory()
         with self.lock:
             if self.path.exists():
-                return json.loads(self.path.read_text())
+                stored = json.loads(self.path.read_text())
+                return {**stored, "rerank": normalize_rerank(stored.get("rerank"))}
             return self.defaults(host)
+
+    def rerank_route(self, settings=None, host=None, *, require_ready=True) -> dict | None:
+        """선택한 리랭커의 접속 정보. 사용 안 함이면 None."""
+        host, settings = host or inventory(), settings or self.settings(host)
+        chosen = normalize_rerank(settings.get("rerank"))
+        if not chosen:
+            return None
+        entries = {e["id"]: e for e in self.catalog()["entries"] if "rerank" in e["roles"]}
+        if chosen not in entries:
+            raise ValueError("리랭커로 등록되지 않은 모델입니다. 리랭킹 설정을 다시 선택하세요.")
+        local = entries[chosen]["provider"] != "api"
+        if settings["mode"] == "local" and not local:
+            raise ValueError("온프레미스 모드에서는 API 리랭커를 쓸 수 없습니다. 로컬 리랭커를 선택하거나 리랭킹을 끄세요.")
+        if local and (settings["mode"] == "api" or not host["local_ai_allowed"]):
+            chosen = API_RERANK   # 다른 역할과 같이, 로컬을 쓸 수 없는 상황에서는 API 로 돌린다
+        entry = entries[chosen]
+        if entry["provider"] != "api":
+            capacity = max((g["memory_total_mib"] or 0 for g in host["gpu"]["devices"]), default=0)
+            if capacity < entry["min_gpu_mib"]:
+                raise ValueError("로컬 리랭커에 필요한 GPU 메모리가 부족합니다.")
+        if require_ready and not entry["ready"]:
+            reason = "서버가 실행 중이 아닙니다. ./scripts/server.sh start rerank 로 시작하세요." if entry["provider"] != "api" \
+                else "API 키가 설정되지 않았습니다."
+            raise ValueError(f"리랭커({entry['label']})를 쓸 수 없습니다: {reason} 장비·모델 탭에서 리랭킹을 끌 수도 있습니다.")
+        return {**entry, "api_key": api_key(entry)}
 
     def route(self, role: str, settings=None, host=None, *, require_ready=True) -> dict:
         host, settings = host or inventory(), settings or self.settings(host)
@@ -220,7 +266,7 @@ class ModelControl:
             raise ValueError("모델 또는 서버 준비가 필요합니다. 장비·모델 탭에서 다운로드 및 서버 상태를 확인하세요.")
         return {**entry, "api_key": api_key(entry)}
 
-    def save(self, mode: str, choices: dict, rerank=False) -> dict:
+    def save(self, mode: str, choices: dict, rerank: bool | str = "") -> dict:
         if mode not in {"auto", "api", "local"} or set(choices) != set(ROLES):
             raise ValueError("실행 모드와 네 역할의 모델을 모두 선택하세요.")
         host = inventory()
@@ -233,11 +279,20 @@ class ModelControl:
                 raise ValueError("GPU 없는 장비 또는 API 모드에서는 로컬 모델을 선택할 수 없습니다.")
             if not local and mode == "local":
                 raise ValueError("온프레미스 모드에서는 API 모델을 선택할 수 없습니다.")
-        if mode == "local" and rerank:
-            raise ValueError("현재 리랭커는 API 전용입니다. 온프레미스 모드에서는 리랭킹을 끄세요.")
-        value = {"version": 1, "mode": mode, "choices": choices, "rerank": bool(rerank)}
+        rerank = normalize_rerank(rerank)
+        if rerank:
+            entry = known.get(rerank)
+            if not entry or "rerank" not in entry["roles"]:
+                raise ValueError("리랭커로 사용할 수 없는 모델입니다.")
+            local = entry["provider"] != "api"
+            if local and not host["local_ai_allowed"]:
+                raise ValueError("GPU 없는 장비에서는 로컬 리랭커를 선택할 수 없습니다.")
+            if local and mode == "api":
+                raise ValueError("API 모드에서는 로컬 리랭커를 선택할 수 없습니다. API 리랭커를 쓰거나 리랭킹을 끄세요.")
+        value = {"version": 1, "mode": mode, "choices": choices, "rerank": rerank}
         for role in ROLES:
             self.route(role, value, host, require_ready=False)
+        self.rerank_route(value, host, require_ready=False)
         with self.lock:
             write_json(self.path, value)
         return value
@@ -295,8 +350,13 @@ class ModelControl:
             except ValueError as exc:
                 effective[role] = {"error": str(exc)}
         db = self.database(effective["embedding"]) if "model" in effective["embedding"] else {"ready": False}
+        try:
+            reranker = self.rerank_route(settings, host, require_ready=False)
+            reranker = {k: v for k, v in reranker.items() if k != "api_key"} if reranker else None
+        except ValueError as exc:
+            reranker = {"error": str(exc)}
         return {"hardware": host, "recommendation": recommend(host["gpu"]["devices"]), **catalog,
-                "settings": settings, "effective": effective, "database": db}
+                "settings": settings, "effective": effective, "rerank": reranker, "database": db}
 
 
 control = ModelControl()

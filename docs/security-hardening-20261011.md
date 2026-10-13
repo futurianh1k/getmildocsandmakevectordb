@@ -51,7 +51,7 @@
 | 환경변수 | 의미 |
 |---|---|
 | `APP_API_TOKEN` | 설정하면 API 인증을 요구. 외부 바인딩 시 필수 |
-| `CRAWL_ALLOWED_HOSTS` | 수집 허용 호스트 추가(쉼표 구분). 기본 `mnd.go.kr` |
+| `CRAWL_ALLOWED_HOSTS` | 수집 허용 호스트 추가(쉼표 구분). 기본값은 [기관 레지스트리](crawl-foundation-20261011.md)에서 켜진 기관의 도메인 |
 | `ALLOWED_LLM_ENDPOINTS` | 직접 입력을 허용할 LLM 엔드포인트(쉼표 구분) |
 | `HOST`, `PORT` | `python app.py` 바인딩. `scripts/run.sh`는 기존대로 `--host`, `--port` |
 
@@ -60,8 +60,9 @@
 - `/api/llm/test`와 수동 엔드포인트 수집은 허용 목록에 없는 주소를 400으로 거부한다.
   자체 호스팅 주소는 `ALLOWED_LLM_ENDPOINTS`에 등록한다.
 - Tailscale 등으로 `0.0.0.0`에 열어 쓰는 운영 환경(예: `docs/README.md`의 접근 주소)에서는
-  `.env`에 `APP_API_TOKEN`을 설정한다. `scripts/run.sh --host 0.0.0.0`은 이 검사를 거치지 않으므로
-  토큰을 설정하지 않으면 여전히 인증 없이 열린다.
+  `.env`에 `APP_API_TOKEN`을 설정한다. `scripts/run.sh`와 `scripts/server.sh`도 127.0.0.1 이외 주소는
+  토큰이 없으면 시작하지 않는다. 다만 Tailscale처럼 127.0.0.1로 넘겨주는 프록시를 거친 접근은
+  서버가 구분하지 못하므로, 프록시를 쓰는 장비에서는 토큰을 직접 설정해야 한다([실행 방법](running.md#다른-기기에서-접속)).
 - Docker 컨테이너 내부는 0.0.0.0에 바인딩하지만 포트는 호스트 127.0.0.1에만 게시된다.
 - 인증을 켜도 수집 작업의 `job.error`는 `repr(e)`를 그대로 UI에 보여 준다(2단계 과제).
 

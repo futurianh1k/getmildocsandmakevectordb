@@ -87,7 +87,7 @@ def test_editions_keep_identical_text_and_merged_paragraph_page_ranges(tmp_path,
         def __len__(self): return 3
         def close(self): pass
     class Analyzer:
-        def __init__(self, _): self.doc, self.body_size = Doc(), 10
+        def __init__(self, _, **__): self.doc, self.body_size = Doc(), 10
         def blocks(self): return [{"type": "para", "page": 2, "page_end": 3, "text": "공통 국방 정책을 확인한다."}]
         def figures(self): return []
     monkeypatch.setattr(dataset, "PdfAnalyzer", Analyzer)

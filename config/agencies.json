@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "scope_note": "특수전·군 정보 조직(특전사, UDT/SEAL, 정보사 등)은 수집 범위에서 제외한다. agency_registry.py가 해당 항목을 거부한다.",
+  "agencies": [
+    {
+      "id": "mnd",
+      "name": "국방부",
+      "parent": "",
+      "branch": "공통",
+      "org_type": "ministry",
+      "domains": ["mnd.go.kr"],
+      "enabled": true,
+      "verified_at": "2026-10-11",
+      "min_delay_sec": 1.2,
+      "robots": "enforce",
+      "robots_basis": "",
+      "sources": [
+        {
+          "name": "정책자료집",
+          "url": "https://www.mnd.go.kr/mnd/173/subview.do",
+          "kind": "board",
+          "notes": "2026-10-11 확인: robots.txt가 / 와 /mnd/index.do 외 전체를 금지한다. 이 경로와 첨부 PDF 경로(/staticfile/)도 금지 대상."
+        }
+      ],
+      "notes": "기존 수집분(data/runs*)의 출처."
+    }
+  ]
+}

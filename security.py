@@ -12,7 +12,6 @@ from fastapi.responses import JSONResponse
 
 COOKIE_NAME = "api_token"
 PUBLIC_API_PATHS = frozenset({"/api/auth/login"})
-DEFAULT_CRAWL_HOSTS = ("mnd.go.kr",)
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 
 
@@ -63,18 +62,19 @@ def resolve_output_root(value: str, data_dir: Path) -> Path:
     return resolved
 
 
-def _hostnames(env: str, defaults: tuple[str, ...] = ()) -> set[str]:
-    extra = {h.strip().lower() for h in os.getenv(env, "").split(",") if h.strip()}
-    return {*defaults, *extra}
+def allowed_crawl_hosts() -> set[str]:
+    """기관 레지스트리에서 켜진 기관의 도메인과 CRAWL_ALLOWED_HOSTS 로 추가한 호스트."""
+    from agency_registry import crawl_hosts, load_registry
+    return set(crawl_hosts(load_registry()))
 
 
 def validate_start_url(url: str) -> str:
     parts = urlsplit(url)
     host = (parts.hostname or "").lower()
-    allowed = _hostnames("CRAWL_ALLOWED_HOSTS", DEFAULT_CRAWL_HOSTS)
+    allowed = allowed_crawl_hosts()
     if (parts.scheme != "https" or parts.username or parts.password or not host
             or not any(host == a or host.endswith("." + a) for a in allowed)):
-        raise ValueError("start_url은 허용된 사이트의 https 주소여야 합니다. (허용 호스트 추가: CRAWL_ALLOWED_HOSTS)")
+        raise ValueError("start_url은 기관 레지스트리(config/agencies.json)에 켜진 기관의 https 주소여야 합니다.")
     return url
 
 

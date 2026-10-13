@@ -10,16 +10,19 @@
 <div class="wrap">
   <header>
     <h1>국방부 정책자료집 수집·RAG 구축기</h1>
-    <p>국방부 정책자료를 수집하고, 원문·표·도표를 근거로 질문에 답한다.</p>
+    <p>국방부 정책자료를 수집하고, 본문과 부록을 합친 전체 원문·표·도표를 근거로 질문에 답한다.</p>
     <div class="hardwareStrip" id="hardwareStrip" aria-live="polite">서버 장비 확인 중…</div>
   </header>
 
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="ask" role="tab" aria-selected="true">질의응답</button>
+    <button class="tab" data-tab="history" role="tab" aria-selected="false">대화 기록</button>
+    <button class="tab" data-tab="eval" role="tab" aria-selected="false">평가</button>
     <button class="tab" data-tab="crawl" role="tab" aria-selected="false">문서 수집</button>
     <button class="tab" data-tab="models" role="tab" aria-selected="false">장비·모델</button>
     <button class="tab" data-tab="ocr" role="tab" aria-selected="false">OCR 실험</button>
     <button class="tab" data-tab="vector" role="tab" aria-selected="false">VectorDB 관리</button>
+    <button class="tab" data-tab="admin" role="tab" aria-selected="false">관리자 설정</button>
   </nav>
 
   <div id="tab-ask" class="tabPanel">
@@ -31,6 +34,7 @@
         <textarea id="question" rows="2" maxlength="500" placeholder="예: 북한 특수작전군 병력 규모는? (Ctrl+Enter로 질문)"></textarea>
         <div class="askSide">
           <label>발간 연도<select id="askYear"><option value="">전체 (최신판 우선)</option></select></label>
+          <label>답변 형식<select id="askStyle"><option value="report">보고서</option><option value="brief">간결</option></select></label>
           <button id="askBtn">질문하기</button>
         </div>
       </div>
@@ -38,12 +42,46 @@
     </section>
 
     <section class="card" id="answerCard" hidden>
-      <div class="answerMeta" id="answerMeta"></div>
+      <div class="answerHead">
+        <div class="answerMeta" id="answerMeta"></div>
+        <div class="answerTools"><button id="copyAnswer" class="link" disabled>복사</button><button id="saveAnswer" class="link" disabled>Markdown 저장</button></div>
+      </div>
       <div class="answer" id="answer"></div>
       <div class="verifyWarn" id="verifyWarn" hidden></div>
+      <div id="answerFeedback"></div>
       <h3>근거 자료</h3>
       <ol class="sources" id="sources"></ol>
     </section>
+  </div>
+
+  <div id="tab-history" class="tabPanel" hidden>
+    <section class="card">
+      <div class="sectionHead"><h2>대화 기록</h2><button id="refreshHistory" class="secondary">새로고침</button></div>
+      <p class="hint">질의응답 탭의 질문과 답변, 그때 쓴 근거 원문·모델·설정을 서버에 남깁니다. 재학습 자료와 대화 분석에 씁니다.</p>
+      <p class="hint" id="historyStats">기록을 불러오는 중…</p>
+      <div class="historyFilters">
+        <label>검색<input id="historySearch" maxlength="200" placeholder="질문·답변에 들어 있는 말"></label>
+        <label>결과<select id="historyStatus"><option value="">전체</option><option value="answered">답변함</option><option value="not_found">자료 없음</option><option value="error">실패</option></select></label>
+        <label>평가<select id="historyRating"><option value="">전체</option><option value="up">좋은 답</option><option value="down">아쉬운 답</option><option value="unrated">평가 없음</option></select></label>
+      </div>
+      <div class="actions"><a href="/api/history/export?format=records">분석용 JSONL</a><a href="/api/history/export?format=training">재학습용 JSONL (아쉬운 답 제외)</a><a href="/api/history/export?format=training&amp;approved=true">재학습용 JSONL (사람이 확인한 것만)</a></div>
+      <div id="historyList"></div>
+      <div class="actions historyPager"><button id="historyPrev" class="secondary" disabled>이전</button><span id="historyPage" class="hint"></span><button id="historyNext" class="secondary" disabled>다음</button></div>
+    </section>
+    <section class="card" id="historyDetail" hidden></section>
+  </div>
+
+  <div id="tab-eval" class="tabPanel" hidden>
+    <section class="card">
+      <div class="sectionHead"><h2>평가셋</h2><button id="refreshEval" class="secondary">새로고침</button></div>
+      <p class="hint">기준 답이 있는 질문 모음입니다. 모델·벡터DB·설정을 바꾼 뒤 같은 질문을 다시 물어 답이 달라졌는지 봅니다. 재실행한 질문은 대화 기록에 남지 않습니다.</p>
+      <p class="hint" id="evalCaseCount">평가셋을 불러오는 중…</p>
+      <div class="historyFilters"><label>실행 이름<input id="evalRunName" maxlength="200" placeholder="예: 리랭커 켠 뒤"></label></div>
+      <div class="actions"><button id="startEvalRun" disabled>지금 설정으로 전체 다시 실행</button><span id="evalMessage" class="hint error" role="status" aria-live="polite"></span></div>
+      <div id="evalCases"></div>
+    </section>
+    <section class="card"><h2>실행 기록</h2><div id="evalRuns"></div></section>
+    <section class="card" id="evalRunDetail" hidden></section>
   </div>
 
   <div id="tab-crawl" class="tabPanel" hidden>
@@ -141,8 +179,9 @@
       <h2>AI 실행 설정</h2>
       <div class="grid">
         <label>실행 방식<select id="executionMode"><option value="auto">자동 — GPU 장비는 로컬, GPU 없는 장비는 API</option><option value="local">온프레미스 — 로컬 GPU 모델만</option><option value="api">API — 원격 모델만</option></select></label>
-        <label class="check"><input id="modelRerank" type="checkbox"> Furiosa API 리랭킹 사용</label>
+        <label>리랭킹 — 검색 결과 재정렬<select id="modelRerank"></select><span class="hint" id="rerankHint"></span></label>
       </div>
+      <div class="actions"><button id="testRerank" class="secondary">리랭커 연결 검사</button></div>
       <p class="hint" id="recommendation"></p>
       <div class="modelRoles" id="modelRoles"></div>
       <div class="actions"><button id="saveModels">변경 적용</button><span id="modelMessage" role="status" aria-live="polite"></span></div>
@@ -193,11 +232,33 @@
     </section>
     <section class="card"><h2>VectorDB 버전 기록</h2><div class="historyFilters"><label>검색<input id="vectorSearch" placeholder="이름·모델·데이터셋·버전·메모"></label></div><div id="vectorVersions"></div><div id="vectorDetail" hidden></div></section>
   </div>
+  <div id="tab-admin" class="tabPanel" hidden>
+    <section class="card">
+      <h2>RAG 설정</h2>
+      <p class="hint" id="ragSettingsState">설정을 불러오는 중…</p>
+      <form id="ragSettingsForm">
+        <div id="ragSettingsFields"></div>
+        <div class="actions settingsActions"><button id="saveRagSettings" type="submit">저장</button><button id="resetRagSettings" type="button" class="secondary" disabled>기본값으로 되돌리기</button><span id="ragSettingsMessage" role="status" aria-live="polite"></span></div>
+      </form>
+    </section>
+    <section class="card">
+      <h2>문맥 예산 (저장된 값 기준)</h2>
+      <p class="hint" id="ragBudgetModel"></p>
+      <div id="ragBudget"></div>
+      <p class="hint">토큰 수는 글자 수로 어림한 값이라 실제와 10~20% 다를 수 있습니다. 답변 모델과 리랭커는 장비·모델 탭에서 고릅니다.</p>
+    </section>
+  </div>
 </div>
 <script src="/static/auth.js"></script>
 <script src="/static/app.js"></script>
+<script src="/static/vendor/marked.umd.js"></script>
+<script src="/static/vendor/purify.min.js"></script>
 <script src="/static/ask.js"></script>
+<script src="/static/feedback.js"></script>
+<script src="/static/history.js"></script>
+<script src="/static/eval.js"></script>
 <script src="/static/models.js"></script>
 <script src="/static/management.js"></script>
+<script src="/static/settings.js"></script>
 </body>
 </html>

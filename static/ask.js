@@ -23,7 +23,7 @@
   });
 
   const initialTab = new URLSearchParams(location.search).get('tab');
-  if (['ask', 'crawl', 'models', 'ocr', 'vector'].includes(initialTab)) {
+  if (['ask', 'history', 'eval', 'crawl', 'models', 'ocr', 'vector', 'admin'].includes(initialTab)) {
     document.querySelector(`[data-tab="${initialTab}"]`).click();
   }
 
@@ -59,25 +59,65 @@
     }
   }
 
-  // 답변 텍스트의 [n]을 근거 링크로 바꿔 넣는다(HTML 주입 없이 노드로 구성)
-  function renderAnswer(el, text, nSources) {
-    el.textContent = '';
-    const parts = text.split(/(\[\d+\])/);
-    for (const part of parts) {
-      const m = part.match(/^\[(\d+)\]$/);
-      if (m && Number(m[1]) >= 1 && Number(m[1]) <= nSources) {
-        const a = document.createElement('a');
-        a.href = `#src-${m[1]}`;
-        a.className = 'cite';
-        a.textContent = m[1];
-        a.title = `근거 ${m[1]}`;
-        a.onclick = ev => { ev.preventDefault(); focusSource(m[1]); };
-        el.appendChild(a);
-      } else {
-        el.appendChild(document.createTextNode(part));
+  // 모델이 쓴 마크다운에서 허용하는 것: 제목·문단·목록·표·강조·코드뿐이다. 링크와 이미지는 받지 않는다
+  // (수집 문서에 섞인 문구가 답변을 통해 외부 주소를 열게 하지 못하도록).
+  const SAFE_HTML = {
+    ALLOWED_TAGS: ['h1', 'h2', 'h3', 'h4', 'h5', 'h6', 'p', 'br', 'hr', 'strong', 'em', 'del', 'ul', 'ol', 'li',
+                   'blockquote', 'code', 'pre', 'table', 'thead', 'tbody', 'tr', 'th', 'td'],
+    ALLOWED_ATTR: ['align', 'start'],
+  };
+
+  function citeLink(n) {
+    const a = document.createElement('a');
+    a.href = `#src-${n}`;
+    a.className = 'cite';
+    a.textContent = n;
+    a.title = `근거 ${n}`;
+    a.onclick = ev => { ev.preventDefault(); focusSource(n); };
+    return a;
+  }
+
+  // 글자 노드 안의 [n]을 근거 링크로 바꾼다(HTML 주입 없이 노드로 구성). 코드 블록 안은 건드리지 않는다.
+  function linkCitations(root, nSources) {
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const targets = [];
+    while (walker.nextNode()) {
+      const node = walker.currentNode;
+      if (/\[\d+\]/.test(node.nodeValue) && !node.parentElement.closest('code, pre')) targets.push(node);
+    }
+    for (const node of targets) {
+      const fragment = document.createDocumentFragment();
+      for (const part of node.nodeValue.split(/(\[\d+\])/)) {
+        const m = part.match(/^\[(\d+)\]$/);
+        if (m && Number(m[1]) >= 1 && Number(m[1]) <= nSources) fragment.appendChild(citeLink(m[1]));
+        else if (part) fragment.appendChild(document.createTextNode(part));
       }
+      node.replaceWith(fragment);
     }
   }
+
+  // 답변(마크다운)을 화면에 그린다. 라이브러리를 못 불러왔으면 글자 그대로 보여 준다.
+  function renderAnswer(el, text, nSources) {
+    renderMarkdown(el, text);
+    linkCitations(el, nSources);
+  }
+
+  function renderMarkdown(el, text) {
+    if (!window.marked || !window.DOMPurify) {
+      el.classList.remove('md');
+      el.textContent = text;
+      return;
+    }
+    el.classList.add('md');
+    el.innerHTML = DOMPurify.sanitize(marked.parse(text, {gfm: true, breaks: true}), SAFE_HTML);
+    for (const table of el.querySelectorAll('table')) {   // 넓은 표는 답변 안에서 가로로 스크롤한다
+      const wrap = document.createElement('div');
+      wrap.className = 'answerTable';
+      table.replaceWith(wrap);
+      wrap.appendChild(table);
+    }
+  }
+  window.renderMarkdown = renderMarkdown;   // 대화 기록 탭도 같은 규칙으로 그린다
 
   function focusSource(n) {
     const li = $(`src-${n}`);
@@ -161,47 +201,169 @@
     }
   }
 
+  // 서버가 보내는 사건 흐름(Server-Sent Events)을 읽어 사건마다 handle(이름, 값)을 부른다.
+  async function readEvents(response, handle) {
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    for (;;) {
+      const {value, done} = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, {stream: true});
+      let cut;
+      while ((cut = buffer.indexOf('\n\n')) >= 0) {
+        const frame = buffer.slice(0, cut);
+        buffer = buffer.slice(cut + 2);
+        const name = (frame.match(/^event: (.*)$/m) || [])[1];
+        const data = (frame.match(/^data: (.*)$/m) || [])[1];
+        if (name && data) handle(name, JSON.parse(data));
+      }
+    }
+  }
+
+  function metaLine(info, seconds) {
+    const model = (info.model || '').split('/').pop();
+    return `${model} · 검색 ${info.timing.search}초 · ${seconds}` +
+      ` · 리랭킹 ${info.reranker ? info.reranker.split('/').pop() : '없음'}` +
+      (info.used_images.length ? ` · 도표 이미지 ${info.used_images.length}개 확인` : '');
+  }
+
+  // 답변 아래의 '확인 필요' 안내. 오류 판정이 아니라 사람이 근거와 대조해 볼 지점이다.
+  function renderWarnings(data) {
+    const notes = [];
+    const unv = data.unverified || [], weak = data.weak_citations || [];
+    if (data.truncated) notes.push(`답변이 길이 상한(${Number(data.max_tokens).toLocaleString()}토큰)에 닿아 중간에 끊겼습니다 — 관리자 설정 탭에서 답변 길이 상한을 늘릴 수 있습니다`);
+    if (unv.length) notes.push(`근거 원문에서 그대로 찾지 못한 수치 — ${unv.join(', ')}`);
+    if (weak.length) notes.push(`인용한 근거와 표현이 거의 겹치지 않는 문장 ${weak.length}개 — ` +
+      weak.slice(0, 3).map(w => `"${w.text.slice(0, 40)}${w.text.length > 40 ? '…' : ''}" [${w.cited.join('][')}]`).join(', ') +
+      (weak.length > 3 ? ' 등' : ''));
+    if (data.unreadable_sources) notes.push(`글자가 깨져 읽을 수 없는 근거 ${data.unreadable_sources}건을 제외했습니다(해당 문서는 다시 처리해야 합니다)`);
+    const box = $('verifyWarn');
+    box.hidden = !notes.length;
+    box.replaceChildren();
+    if (!notes.length) return;
+    box.append('확인 필요');
+    const list = document.createElement('ul');
+    for (const note of notes) { const li = document.createElement('li'); li.textContent = note; list.appendChild(li); }
+    box.append(list, '아래 근거 자료와 대조해 보세요.');
+  }
+
+  // 이 화면에서 이어진 질문을 대화 기록에서 한 묶음으로 본다. 새로고침하면 새 묶음이다.
+  const sessionId = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `s-${Date.now()}-${Math.random().toString(36).slice(2)}`;
   let busy = false;
+  let last = null;   // 복사·저장에 쓰는 마지막 답변
   async function ask() {
     const q = $('question').value.trim();
     if (q.length < 2 || busy) return;
     busy = true;
-    $('askBtn').disabled = true;
+    last = null;
+    $('askBtn').disabled = $('copyAnswer').disabled = $('saveAnswer').disabled = true;
     $('answerCard').hidden = false;
     $('answer').className = 'answer pending';
     const t0 = Date.now();
-    const tick = () => { $('answer').textContent = `근거를 찾고 답변을 만드는 중… ${((Date.now() - t0) / 1000).toFixed(0)}초`; };
+    const elapsed = () => ((Date.now() - t0) / 1000).toFixed(0);
+    let stage = '근거를 찾는 중…';
+    const tick = () => { if ($('answer').classList.contains('pending')) $('answer').textContent = `${stage} ${elapsed()}초`; };
     tick();
     const timer = setInterval(tick, 500);
     $('answerMeta').textContent = '';
     $('sources').textContent = '';
     $('verifyWarn').hidden = true;
+    $('answerFeedback').replaceChildren();
+
+    let text = '', nSources = 0, drawn = false, finished = false;
+    const draw = () => { drawn = false; renderAnswer($('answer'), text, nSources); };
+    const handle = (name, data) => {
+      if (name === 'sources') {
+        nSources = data.sources.length;
+        renderSources({...data, cited: []});
+        stage = '답변을 작성하는 중…';
+        if (nSources) $('answerMeta').textContent = metaLine(data, '작성 중…');
+      } else if (name === 'delta') {
+        text += data.text;
+        $('answer').className = 'answer';
+        if (!drawn) { drawn = true; requestAnimationFrame(draw); }   // 조각마다 다시 그리지 않고 화면 갱신 주기에 맞춘다
+      } else if (name === 'done') {
+        finished = true;
+        text = data.answer;
+        $('answer').className = 'answer';
+        renderAnswer($('answer'), text, data.sources.length);
+        renderWarnings(data);
+        $('answerMeta').textContent = data.sources.length ? metaLine(data, `생성 ${data.timing.generate}초`) : '';
+        renderSources(data);
+        last = {...data, question: q, asked_at: new Date()};
+        $('copyAnswer').disabled = $('saveAnswer').disabled = false;
+        // 기록된 답이면 바로 평가할 수 있게 한다(기록을 껐으면 history_id 가 비어 있다).
+        if (data.history_id && window.feedbackWidget) $('answerFeedback').append(window.feedbackWidget({id: data.history_id, answer: data.answer}));
+      } else if (name === 'error') {
+        throw new Error(data.detail);
+      }
+    };
     try {
-      const body = {question: q, k: 6};
+      const body = {question: q, style: $('askStyle').value, session_id: sessionId};   // 근거 수는 관리자 설정의 형식별 값을 쓴다
       if ($('askYear').value) body.year = Number($('askYear').value);
-      const r = await fetch('/api/ask', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
-      const data = await r.json();
-      if (!r.ok) throw new Error(data.detail || `HTTP ${r.status}`);
-      clearInterval(timer);
-      $('answer').className = 'answer';
-      renderAnswer($('answer'), data.answer, data.sources.length);
-      const unv = data.unverified || [];
-      $('verifyWarn').hidden = !unv.length;
-      $('verifyWarn').textContent = unv.length
-        ? `확인 필요: 근거 원문에서 그대로 찾지 못한 수치 — ${unv.join(', ')}. 아래 근거 자료와 대조해 보세요.` : '';
-      const model = (data.model || '').split('/').pop();
-      $('answerMeta').textContent = `${model} · 검색 ${data.timing.search}초 · 생성 ${data.timing.generate}초` +
-        (data.used_images.length ? ` · 도표 이미지 ${data.used_images.length}개 확인` : '');
-      renderSources(data);
+      const r = await fetch('/api/ask/stream', {method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+      if (!r.ok) {
+        const data = await r.json().catch(() => ({}));
+        throw new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${r.status}`);
+      }
+      await readEvents(r, handle);
+      if (!finished) throw new Error('답변이 끝나기 전에 연결이 끊겼습니다. 다시 질문해 주세요.');
     } catch (e) {
-      clearInterval(timer);
-      $('answer').className = 'answer error';
-      $('answer').textContent = `오류: ${e.message}`;
+      // 쓰던 답이 있으면 남겨 두고 그 아래에 오류를 알린다.
+      if (text) { $('verifyWarn').hidden = false; $('verifyWarn').textContent = `오류: ${e.message}`; }
+      else { $('answer').className = 'answer error'; $('answer').textContent = `오류: ${e.message}`; }
     } finally {
+      clearInterval(timer);
       busy = false;
       $('askBtn').disabled = false;
     }
   }
+
+  // 저장·복사용 마크다운: 질문, 답변, 번호가 맞는 근거 목록
+  function exportMarkdown(res) {
+    const lines = [`> 질문: ${res.question}`, '', res.answer, ''];
+    if (res.sources.length) {
+      lines.push('---', '', '## 근거 자료', '');
+      for (const s of res.sources) {
+        const pages = s.page_end && s.page_end !== s.page_start ? `${s.page_start}-${s.page_end}` : s.page_start;
+        lines.push(`${s.n}. ${s.title} ${s.edition || ''} · p.${pages} · ${TYPE_KO[s.content_type] || s.content_type}`.replace(/\s+/g, ' ') +
+          (s.section_path ? ` — ${s.section_path}` : '') + (s.source_url ? ` (${s.source_url})` : ''));
+      }
+      lines.push('');
+    }
+    lines.push(`_${res.asked_at.toLocaleString('ko-KR')} · ${(res.model || '').split('/').pop()} · AI가 위 근거 자료로 작성한 답변입니다. 수치는 원문과 대조해 확인하세요._`);
+    return lines.join('\n');
+  }
+
+  async function copyText(text) {
+    if (navigator.clipboard && window.isSecureContext) return navigator.clipboard.writeText(text);
+    // http 로 접속한 경우(예: 사내망 주소) 클립보드 API 를 쓸 수 없다.
+    const area = document.createElement('textarea');
+    area.value = text; area.style.position = 'fixed'; area.style.opacity = '0';
+    document.body.appendChild(area); area.select();
+    const ok = document.execCommand('copy');
+    area.remove();
+    if (!ok) throw new Error('copy');
+  }
+
+  $('copyAnswer').onclick = async () => {
+    if (!last) return;
+    try { await copyText(exportMarkdown(last)); $('copyAnswer').textContent = '복사됨'; }
+    catch (e) { $('copyAnswer').textContent = '복사 실패'; }
+    setTimeout(() => { $('copyAnswer').textContent = '복사'; }, 1500);
+  };
+  $('saveAnswer').onclick = () => {
+    if (!last) return;
+    const stamp = last.asked_at.toISOString().slice(0, 16).replace(/[-:T]/g, '');
+    const link = document.createElement('a');
+    link.href = URL.createObjectURL(new Blob([exportMarkdown(last)], {type: 'text/markdown;charset=utf-8'}));
+    link.download = `답변-${stamp}.md`;
+    link.click();
+    URL.revokeObjectURL(link.href);
+  };
+  try { $('askStyle').value = localStorage.getItem('askStyle') || 'report'; } catch (e) { /* 저장소를 못 쓰면 기본값 */ }
+  $('askStyle').onchange = () => { try { localStorage.setItem('askStyle', $('askStyle').value); } catch (e) { /* 무시 */ } };
 
   $('askBtn').onclick = ask;
   $('question').addEventListener('keydown', e => {

@@ -1,5 +1,8 @@
 from __future__ import annotations
 import asyncio, io, json, shutil, sys, tempfile, threading
+import os
+# 수집 정책은 기관 레지스트리의 호스트만 허용한다. 모의 서버 주소를 임시 허용 호스트로 더한다.
+os.environ.setdefault("CRAWL_ALLOWED_HOSTS", "127.0.0.1")
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse, parse_qs

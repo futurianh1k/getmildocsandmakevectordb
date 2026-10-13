@@ -72,7 +72,8 @@ def check_cancel(job):
 class ModelSettings(BaseModel):
     mode: str = "auto"
     choices: dict[str, str]
-    rerank: bool = False
+    # 리랭커 모델 id, 또는 ""(사용 안 함). 이전 화면이 보내던 불리언도 받는다(true = API 리랭커).
+    rerank: bool | str = Field("", max_length=100)
 
 
 class ModelAction(BaseModel):
@@ -213,6 +214,13 @@ async def test_model(req: ModelAction):
             client.embed_headers = {"Authorization": f"Bearer {route['api_key']}"} if route["api_key"] else {}
             vectors = asyncio.run(client.embed(["국방 정책 문서 검색 연결 검사"]))
             return {"ok": True, "dimension": len(vectors[0]), "model": route["model"], "resources": timer.finish()}
+        if "rerank" in route["roles"]:
+            from rag_index import FuriosaClient
+            scores = FuriosaClient(metrics=request_metrics).rerank(
+                "북한 특수작전군 병력 규모", ["북한 특수작전군 병력은 20만여 명으로 평가된다.", "국방부 청사 주차장 이용 안내"], route=route)
+            ordered = "관련 문서를 더 높게 평가함" if scores[0] > scores[1] else "관련 문서를 더 높게 평가하지 못함"
+            return {"ok": scores[0] > scores[1], "model": route["model"], "resources": timer.finish(),
+                    "message": f"관련 {scores[0]:.3f} / 무관 {scores[1]:.3f} · {ordered}"}
         if route["provider"] == "paddle":
             return {"ok": True, "model": route["label"], "message": "OCR 샘플 페이지로 인식 결과를 확인하세요."}
         response = chat(route, [{"role": "user", "content": "준비되었습니다. 라고만 답해."}], 64, request_metrics)

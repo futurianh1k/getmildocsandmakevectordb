@@ -5,10 +5,10 @@
 #   ./scripts/run.sh                 # 127.0.0.1:8000 (기본: 로컬만)
 #   ./scripts/run.sh --port 8080
 #   ./scripts/run.sh --reload            # 개발용 자동 재시작
-#   ./scripts/run.sh --host 0.0.0.0      # 외부 노출. 아래 경고를 읽고 쓴다.
+#   ./scripts/run.sh --host 0.0.0.0      # 외부 노출. .env 에 APP_API_TOKEN 이 있어야 한다.
 #
-# 기본값은 로컬 접근이다. 모델 선택·다운로드·문서 수집 API에는 인증이 없다.
-# 외부 접근이 필요하면 인증 프록시 뒤에서 실행한다.
+# 터미널에 붙어서 도는 개발용 실행이다. 백그라운드로 띄우고 관리하려면 ./scripts/server.sh 를 쓴다.
+# 기본값은 로컬 접근이다. 127.0.0.1 이외 주소로 열려면 APP_API_TOKEN 을 설정해야 한다.
 #
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -18,14 +18,18 @@ cd "$(dirname "$0")/.."
 HOST="${HOST:-127.0.0.1}" PORT="${PORT:-8000}" RELOAD=""
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --host)   HOST="$2"; shift 2
-              [[ $HOST == 127.0.0.1 || $HOST == localhost ]] || \
-                echo "경고: $HOST 로 연다. 인증 프록시 설정을 확인한다(위 주석 참고)." >&2 ;;
+    --host)   HOST="$2"; shift 2 ;;
     --port)   PORT="$2"; shift 2 ;;
     --reload) RELOAD="--reload"; shift ;;
     *) echo "알 수 없는 옵션: $1" >&2; exit 2 ;;
   esac
 done
+
+if [[ $HOST != 127.0.0.1 && $HOST != localhost && $HOST != ::1 && -z ${APP_API_TOKEN:-} ]] \
+   && ! grep -Eq '^(export +)?APP_API_TOKEN=.+' .env 2>/dev/null; then
+  echo "오류: $HOST 로 열려면 .env 에 APP_API_TOKEN 을 설정해야 한다. 인증 없이 외부에 노출하지 않는다." >&2
+  exit 1
+fi
 
 # Qdrant 로컬 모드는 한 프로세스만 vectordb/ 를 열 수 있다. 색인 작업과 동시에 띄우면
 # 서버가 색인을 못 읽고 503 을 낸다. 미리 알려 준다.

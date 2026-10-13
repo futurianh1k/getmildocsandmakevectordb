@@ -16,10 +16,11 @@ from urllib.parse import unquote, urljoin, urlparse
 
 from playwright.async_api import async_playwright, BrowserContext, Page, TimeoutError as PlaywrightTimeoutError
 
+from crawl_policy import CrawlBlocked, CrawlPolicy, build_policy, get_checked, route_handler
 from llm import enrich_metadata
 from models import CrawlConfig, AttachmentRecord, DocumentRecord
 from rag import build_chunks, convert_office_to_pdf, extract_any, guess_toc, write_jsonl
-from storage import (append_global, load_completed_urls_in_runs, resolve_job_path, sanitize_filename,
+from storage import (GENERIC_LABELS, append_global, load_completed_urls_in_runs, resolve_job_path, sanitize_filename,
                      save_document, sha256_file, to_job_relative, unique_path)
 
 DETAIL_HINT = "selectPublicationUser.do"
@@ -31,7 +32,6 @@ CATEGORY_COUNT_RE = re.compile(r"\s*\(\d+\)\s*$")
 FILE_EXT_RE = re.compile(r"\.(pdf|hwp|hwpx|doc|docx|xls|xlsx|ppt|pptx|txt|csv|zip)(?:$|[?#])", re.I)
 WHITESPACE_RE = re.compile(r"\s+")
 DOWNLOAD_WORDS = re.compile(r"(PDF|HWP|HWPX|첨부|다운로드|download|파일|원문)", re.I)
-GENERIC_LABELS = {"pdf", "pdf 다운로드", "hwp", "hwp 다운로드", "다운로드", "첨부파일", "원문", "파일", "새창", "새 창"}
 OFFICE_EXTS = {".hwp", ".hwpx", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}
 
 Emit = Callable[[str, str], Awaitable[None]]
@@ -384,12 +384,17 @@ async def discover_attachment_candidates(page: Page) -> list[dict]:
     return out
 
 
-async def _save_response_attachment(context: BrowserContext, candidate: dict, detail_url: str, folder: Path, post_title: str, overwrite: bool, job_dir: Path) -> AttachmentRecord | None:
+async def _save_response_attachment(context: BrowserContext, candidate: dict, detail_url: str, folder: Path, post_title: str, overwrite: bool, job_dir: Path,
+                                    policy: CrawlPolicy | None = None) -> AttachmentRecord | None:
     url = candidate.get("direct_url") or ""
     if not url:
         return None
     try:
-        r = await context.request.get(url, headers={"Referer": detail_url}, timeout=60_000)
+        if policy is not None:
+            # context.request 는 route 를 거치지 않으므로 여기서 직접 정책을 적용한다(리다이렉트 단계마다 검사).
+            r = await get_checked(context.request, url, policy, headers={"Referer": detail_url}, timeout=60_000)
+        else:
+            r = await context.request.get(url, headers={"Referer": detail_url}, timeout=60_000)
         if not r.ok:
             return None
         body = await r.body()
@@ -419,6 +424,8 @@ async def _save_response_attachment(context: BrowserContext, candidate: dict, de
             size_bytes=dest.stat().st_size,
             sha256=sha256_file(dest),
         )
+    except CrawlBlocked:
+        raise   # 정책 차단은 '실패'가 아니다. 호출부가 사유를 남기고 클릭 방식으로 다시 시도하지 않는다.
     except Exception:
         return None
 
@@ -648,6 +655,7 @@ async def process_detail(
     stop_event: asyncio.Event,
     emit: Emit,
     counters: dict[str, Any],
+    policy: CrawlPolicy | None = None,
 ) -> str:
     """현재 열린 상세 화면에서 메타데이터/첨부/RAG 청크를 저장하고 상태를 반환한다."""
     await auto_scroll(detail)
@@ -675,7 +683,12 @@ async def process_detail(
     for cand in candidates:
         if stop_event.is_set():
             break
-        att = await _save_response_attachment(context, cand, detail.url, folder, title, config.overwrite, job_dir)
+        try:
+            att = await _save_response_attachment(context, cand, detail.url, folder, title, config.overwrite, job_dir, policy)
+        except CrawlBlocked as blocked:
+            counters["blocked"] = counters.get("blocked", 0) + 1
+            await emit("WARN", f"수집 정책 차단: {blocked} ({cand.get('direct_url')})")
+            continue
         if att is None:
             att = await _click_attachment(detail, cand, folder, title, config.overwrite, job_dir)
         if att and att.sha256 not in seen_hashes:
@@ -831,6 +844,7 @@ async def _crawl_by_category(
     stop_event: asyncio.Event,
     emit: Emit,
     progress: Progress,
+    policy: CrawlPolicy | None = None,
 ) -> None:
     """분류를 하나씩 선택하고, 목록을 스크롤하며 문서 카드를 하나씩 클릭해 처리한다."""
     timeout = config.timeout_ms
@@ -891,7 +905,7 @@ async def _crawl_by_category(
                     await click_card(list_page, item, timeout)
                     status = await process_detail(
                         list_page, context, item, name, list_url,
-                        config, job_dir, docs_root, stop_event, emit, counters,
+                        config, job_dir, docs_root, stop_event, emit, counters, policy,
                     )
                     done_urls.add(item["detail_url"])
                     _count_result(counters, status)
@@ -934,6 +948,7 @@ async def _crawl_by_links(
     stop_event: asyncio.Event,
     emit: Emit,
     progress: Progress,
+    policy: CrawlPolicy | None = None,
 ) -> None:
     """분류 링크가 없는 사이트용: 상세 URL 링크를 새 탭으로 열어 처리한다."""
     if config.category and config.category != "전체":
@@ -987,7 +1002,7 @@ async def _crawl_by_links(
                 await detail.wait_for_timeout(400)
                 status = await process_detail(
                     detail, context, item, "", list_page.url,
-                    config, job_dir, docs_root, stop_event, emit, counters,
+                    config, job_dir, docs_root, stop_event, emit, counters, policy,
                 )
                 done_urls.add(item["detail_url"])
                 _count_result(counters, status)
@@ -1019,7 +1034,14 @@ async def run_crawl(
     stop_event: asyncio.Event,
     emit: Emit = _noop_emit,
     progress: Progress = _noop_progress,
+    policy: CrawlPolicy | None = None,
 ) -> dict[str, Any]:
+    policy = policy or build_policy(config.delay_sec)
+    start = await policy.check(config.start_url)
+    if not start.allowed:
+        # 우회하지 않는다. 사유를 남기고 작업을 실패로 끝낸다.
+        await emit("ERROR", f"수집 정책 차단: {start.reason}")
+        raise CrawlBlocked(start.reason)
     job_dir.mkdir(parents=True, exist_ok=True)
     docs_root = job_dir / "documents"
     docs_root.mkdir(parents=True, exist_ok=True)
@@ -1052,8 +1074,17 @@ async def run_crawl(
             accept_downloads=True,
             locale="ko-KR",
             timezone_id="Asia/Seoul",
-            user_agent="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/154.0 Safari/537.36",
+            user_agent=policy.user_agent,
         )
+        blocked_logs: set[asyncio.Task] = set()
+
+        def on_blocked(message: str) -> None:
+            counters["blocked"] = counters.get("blocked", 0) + 1
+            task = asyncio.ensure_future(emit("WARN", f"수집 정책 차단: {message}"))
+            blocked_logs.add(task)
+            task.add_done_callback(blocked_logs.discard)
+
+        await context.route("**/*", route_handler(policy, on_blocked))
         list_page = await context.new_page()
         list_page.set_default_timeout(config.timeout_ms)
         await emit("INFO", f"목록 접속: {config.start_url}")
@@ -1061,7 +1092,7 @@ async def run_crawl(
         await list_page.wait_for_timeout(800)
 
         all_categories = await list_categories(list_page)
-        args = (config, job_dir, docs_root, done_urls, counters, stop_event, emit, progress)
+        args = (config, job_dir, docs_root, done_urls, counters, stop_event, emit, progress, policy)
         if all_categories:
             categories = pick_categories(all_categories, config.category)
             await emit("INFO", f"분류 {len(all_categories)}개 발견, 수집 대상 {len(categories)}개: " + ", ".join(c["name"] for c in categories))

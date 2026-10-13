@@ -130,6 +130,27 @@ def test_start_job_rejects_foreign_start_url(client):
     assert r.status_code == 400
 
 
+def test_start_job_rejects_start_url_blocked_by_crawl_policy(client, monkeypatch):
+    import crawl_policy
+
+    async def fetch(url, agent):
+        return 200, "User-agent: *\nDisallow: /\n"
+
+    monkeypatch.setattr(app_mod, "build_policy", lambda delay: crawl_policy.CrawlPolicy("TestBot/1.0", fetch=fetch))
+    started = []
+    monkeypatch.setattr(app_mod, "_run_job", lambda job: started.append(job))
+    r = client.post("/api/jobs/start", json={})
+    assert r.status_code == 400 and "robots.txt" in r.json()["detail"]
+    assert not started
+
+
+def test_missing_registry_is_a_clear_400_not_a_500(client, monkeypatch, tmp_path):
+    import agency_registry
+    monkeypatch.setattr(agency_registry, "DEFAULT_PATH", tmp_path / "none.json")
+    r = client.post("/api/jobs/start", json={})
+    assert r.status_code == 400 and "레지스트리" in r.json()["detail"]
+
+
 # ---- LLM endpoint --------------------------------------------------------
 
 def test_llm_endpoint_allowlist(monkeypatch):

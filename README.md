@@ -74,7 +74,8 @@ python app.py
 
 ```bash
 ./scripts/setup-linux.sh     # OS 패키지 + venv(Python 3.11+) + Playwright Chromium
-./scripts/run.sh             # http://127.0.0.1:8000
+./scripts/server.sh start    # 모델 서버 + 웹 서버를 백그라운드로. http://127.0.0.1:8000  (docs/running.md)
+./scripts/run.sh             # 터미널에 붙여 웹 서버만 실행(개발용)
 ```
 
 Docker로 실행하려면:
@@ -141,7 +142,7 @@ VLM OCR 및 앱 답변 검증은 [성능 기록](docs/performance-20261010.md)�
 아래 명령은 기본 `dataset/`·`vectordb/` 경로를 쓰는 기존 파이프라인이다.
 
 ```bat
-:: 1) 데이터셋: 문서 선별(본문/부록 있으면 '전체' 제외, 영문본 제외) → 목차 기반 청킹 → 표·도표 추출
+:: 1) 데이터셋: 문서 선별('전체' 파일이 있으면 그것만, 없으면 본문+부록. 영문본 제외) → 목차 기반 청킹 → 표·도표 추출
 python dataset_builder.py --title "2022년 국방백서"      :: --title 생략 시 전체 문서
 :: 2) 도표를 Qwen3-VL로 설명(결과는 dataset/vlm/에 캐시, 다시 실행하면 새 도표만 처리)
 python figure_enricher.py --concurrency 8

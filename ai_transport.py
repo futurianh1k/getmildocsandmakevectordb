@@ -1,8 +1,10 @@
 """Role-specific OpenAI/vLLM and native Ollama requests with actual usage metrics."""
 from __future__ import annotations
 
+import json
 import threading
 import time
+from typing import Iterator
 
 import httpx
 
@@ -88,20 +90,68 @@ def ollama_usage(data: dict, completion: bool = False) -> dict | None:
     return usage or None
 
 
-def chat(route: dict, messages: list[dict], max_tokens: int, metrics, operation="chat") -> dict:
+def _chat_request(route: dict, messages: list[dict], max_tokens: int, operation: str, stream: bool) -> tuple[str, dict]:
+    """공급자별 대화 요청의 주소와 본문. 로컬 Ollama 는 GPU 로딩을 먼저 확인한다."""
     require_gpu(route)
     if route["provider"] == "ollama":
         ensure_ollama_gpu(route)
-        endpoint = ollama_base(route["endpoint"]) + "/api/chat"
-        body = {"model": route["model"], "messages": ollama_messages(messages), "stream": False,
-                "think": False, "keep_alive": "15m", "options": {"num_ctx": route.get("context", 8192),
-                         "num_predict": max_tokens, "temperature": 0, "num_gpu": 999,
-                         **({"repeat_penalty": 1.1} if operation == "ocr" else {})}}
-    else:
-        endpoint = route["endpoint"].rstrip("/") + "/chat/completions"
-        body = {"model": route["model"], "messages": messages, "max_tokens": max_tokens, "temperature": 0}
-        if route["provider"] != "api":
-            body["chat_template_kwargs"] = {"enable_thinking": False}
+        return ollama_base(route["endpoint"]) + "/api/chat", {
+            "model": route["model"], "messages": ollama_messages(messages), "stream": stream,
+            "think": False, "keep_alive": "15m", "options": {"num_ctx": route.get("context", 8192),
+                     "num_predict": max_tokens, "temperature": 0, "num_gpu": 999,
+                     **({"repeat_penalty": 1.1} if operation == "ocr" else {})}}
+    body = {"model": route["model"], "messages": messages, "max_tokens": max_tokens, "temperature": 0}
+    if route["provider"] != "api":
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+    if stream:
+        body.update(stream=True, stream_options={"include_usage": True})
+    return route["endpoint"].rstrip("/") + "/chat/completions", body
+
+
+def chat_stream(route: dict, messages: list[dict], max_tokens: int, metrics, operation="chat",
+                outcome: dict | None = None) -> Iterator[str]:
+    """답변 글을 생성되는 대로 조각으로 내보낸다. 끝나면 사용량을 기록한다.
+    outcome 을 주면 끝난 뒤 truncated(길이 상한에 닿아 끊겼는지)를 채운다."""
+    started, response, usage, finish = time.perf_counter(), None, None, None
+    try:
+        endpoint, body = _chat_request(route, messages, max_tokens, operation, stream=True)
+        with httpx.stream("POST", endpoint, headers=headers(route), timeout=600, json=body) as response:
+            response.raise_for_status()
+            for line in response.iter_lines():
+                if route["provider"] == "ollama":
+                    if not line.strip():
+                        continue
+                    data = json.loads(line)
+                    piece = data.get("message", {}).get("content") or ""
+                    if data.get("done"):
+                        usage = ollama_usage(data, completion=True)
+                        finish = data.get("done_reason")
+                else:
+                    if not line.startswith("data:"):
+                        continue   # 빈 줄과 ': keep-alive' 같은 주석
+                    payload = line[5:].strip()
+                    if payload == "[DONE]":
+                        break
+                    data = json.loads(payload)
+                    usage = data.get("usage") or usage
+                    choices = data.get("choices") or [{}]
+                    piece = (choices[0].get("delta") or {}).get("content") or ""
+                    finish = choices[0].get("finish_reason") or finish
+                if piece:
+                    yield piece
+        if outcome is not None:
+            outcome["truncated"] = finish == "length"
+        metrics.record(operation=operation, model=route["model"], endpoint=route["endpoint"],
+                       seconds=time.perf_counter() - started, usage=usage, http_status=response.status_code)
+    except (httpx.HTTPError, ValueError, KeyError):
+        metrics.record(operation=operation, model=route["model"], endpoint=route["endpoint"],
+                       seconds=time.perf_counter() - started, status="failed",
+                       http_status=response.status_code if response is not None else None)
+        raise
+
+
+def chat(route: dict, messages: list[dict], max_tokens: int, metrics, operation="chat") -> dict:
+    endpoint, body = _chat_request(route, messages, max_tokens, operation, stream=False)
     started, response = time.perf_counter(), None
     try:
         response = httpx.post(endpoint, headers=headers(route), timeout=600, json=body)

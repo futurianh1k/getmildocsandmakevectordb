@@ -3,13 +3,22 @@
   const el = id => document.getElementById(id);
   const roles = {chat: 'LLM · 텍스트 답변', vision: 'VLM · 도표 이미지 답변', embedding: '문서·질문 임베딩', ocr: 'OCR · 스캔 문서 인식'};
   const statuses = {configured: 'API 설정됨', key_required: '서버 API 키 필요', downloaded: '다운로드 완료', download_required: '다운로드 필요', server_offline: '서버 미연결', installed: '설치됨', ready: '준비됨'};
-  const providers = {api: 'API', ollama: 'Ollama', vllm: 'vLLM', paddle: 'Paddle GPU'};
-  let view, dirty = false, initialized = false, fetching = false, ocrJob = null, pdfs = [];
+  const providers = {api: 'API', ollama: 'Ollama', vllm: 'vLLM', paddle: 'Paddle GPU', transformers: '로컬 서버'};
+  let view, dirty = false, initialized = false, fetching = false, offline = false, ocrJob = null, pdfs = [];
+  const POLL_MS = 5000, POLL_TIMEOUT_MS = 20000;
   const number = n => n == null ? '미보고' : Number(n).toLocaleString('ko-KR', {maximumFractionDigits: 1});
   function node(tag, text, cls) { const n = document.createElement(tag); if (text != null) n.textContent = text; if (cls) n.className = cls; return n; }
   function message(text, error = false) { el('modelMessage').textContent = text; el('modelMessage').className = error ? 'error' : 'okmsg'; }
-  async function request(path, body, method = 'POST') {
-    const response = await fetch(path, body === undefined ? {} : {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)});
+  // fetch 가 던지는 TypeError("Failed to fetch")·TimeoutError 를 사용자가 읽을 수 있는 말로 바꾼다.
+  function connectionError(e) {
+    if (e.name === 'TimeoutError') return '서버 응답이 늦습니다';
+    if (e instanceof TypeError) return '서버에 연결할 수 없습니다 (재시작 중이거나 꺼져 있음)';
+    return e.message;
+  }
+  async function request(path, body, method = 'POST', timeoutMs) {
+    const options = body === undefined ? {} : {method, headers: {'Content-Type': 'application/json'}, body: JSON.stringify(body)};
+    if (timeoutMs) options.signal = AbortSignal.timeout(timeoutMs);
+    const response = await fetch(path, options).catch(e => { throw new Error(connectionError(e)); });
     const data = await response.json();
     if (!response.ok) throw new Error(typeof data.detail === 'string' ? data.detail : `HTTP ${response.status}`);
     return data;
@@ -65,6 +74,27 @@
       field.append(select, hint); buttons.append(prepare, test); row.append(field, buttons); el('modelRoles').append(row); update();
     }
   }
+  // 리랭커는 끌 수 있는 선택 항목이다. 실행 방식에 따라 고를 수 있는 위치(API/로컬)가 달라진다.
+  function renderRerank(choice) {
+    const select = el('modelRerank');
+    const options = [new Option('사용 안 함', '')];
+    for (const entry of view.entries.filter(e => e.roles.includes('rerank') && permitted(e))) {
+      const option = new Option(`${entry.provider === 'api' ? 'API' : '로컬'} · ${entry.label} · ${statuses[entry.status] || entry.status}`, entry.id);
+      option.disabled = entry.fits_hardware === false;
+      options.push(option);
+    }
+    select.replaceChildren(...options);
+    select.value = options.some(o => o.value === choice && !o.disabled) ? choice : '';
+    updateRerankHint();
+  }
+  function updateRerankHint() {
+    const entry = view.entries.find(e => e.id === el('modelRerank').value);
+    el('testRerank').disabled = !entry?.ready;
+    if (!entry) { el('rerankHint').textContent = '검색 결과를 벡터+키워드 점수 순서 그대로 씁니다.'; return; }
+    el('rerankHint').textContent = entry.provider === 'api'
+      ? `${entry.model} · ${entry.endpoint} · 질문과 후보 문서가 외부 API로 전송됩니다.`
+      : `${entry.model} · ${entry.endpoint}` + (entry.ready ? ' · 로컬 GPU에서 처리합니다.' : ' · 서버를 먼저 시작하세요: ./scripts/server.sh start rerank');
+  }
   function renderRuntime() {
     el('runtimeServers').replaceChildren(...view.servers.map(server => {
       const box = node('div', null, 'runtimeRow'); box.append(node('b', `${server.name} · ${providers[server.provider]} ${server.version || ''} · ${server.online ? '연결됨' : '미연결'}`), node('p', server.endpoint));
@@ -78,7 +108,8 @@
     const db = view.database;
     el('modelDatabase').textContent = db.ready ? `준비 완료 · ${number(db.points)}개 청크 · ${number(db.dimension)}차원` : '이 임베딩 모델의 DB가 아직 없습니다. 모델 준비 후 색인을 생성하세요.';
     el('buildModelIndex').disabled = !view.effective.embedding?.ready;
-    el('activeModels').textContent = Object.entries(view.effective).filter(([r]) => r !== 'ocr').map(([r, e]) => `${roles[r]}: ${e.model || e.error}`).join(' · ');
+    el('activeModels').textContent = Object.entries(view.effective).filter(([r]) => r !== 'ocr').map(([r, e]) => `${roles[r]}: ${e.model || e.error}`).join(' · ')
+      + ` · 리랭킹: ${view.rerank ? (view.rerank.model || view.rerank.error) : '사용 안 함'}`;
     el('ocrModelSummary').textContent = `OCR 모델: ${view.effective.ocr?.model || view.effective.ocr?.error} · ${providers[view.effective.ocr?.provider] || ''}`;
     el('recommendation').textContent = view.recommendation.placements.length ? view.recommendation.placements.map(p => `GPU ${p.gpu}: ${p.models.join(' + ')}`).join(' / ') : view.recommendation.message;
   }
@@ -87,25 +118,30 @@
     fetching = true;
     try {
       const previousReady = view?.database.ready;
-      view = await request(`/api/models${force ? '?refresh=true' : ''}`);
+      // 응답이 오지 않는 요청이 fetching 을 붙잡아 갱신이 영영 멈추지 않도록 시간 제한을 둔다.
+      view = await request(`/api/models${force ? '?refresh=true' : ''}`, undefined, 'GET', POLL_TIMEOUT_MS);
+      if (offline) { offline = false; message('서버 연결이 복구되었습니다.'); }
       window.modelControlView = view;
       window.dispatchEvent(new CustomEvent('modelview', {detail: view}));
       renderHardware(view.hardware); renderRuntime();
       if (!initialized || (!dirty && !el('modelRoles').contains(document.activeElement))) {
         el('executionMode').value = view.settings.mode;
-        el('modelRerank').checked = view.settings.rerank;
+        renderRerank(view.settings.rerank);
         renderRoles(Object.fromEntries(Object.entries(view.effective).map(([r, e]) => [r, e.id])));
         initialized = true;
-      }
-      el('modelRerank').disabled = el('executionMode').value === 'local';
+      } else if (!dirty) updateRerankHint();
       if (previousReady !== view.database.ready && window.reloadRagStatus) window.reloadRagStatus();
-    } catch (e) { el('hardwareStrip').textContent = '장비 상태 조회 실패'; message(e.message, true); }
+    } catch (e) {
+      offline = true;
+      el('hardwareStrip').textContent = '장비 상태 조회 실패 · 다시 시도 중…';
+      message(`${e.message} · ${POLL_MS / 1000}초마다 다시 시도합니다.`, true);
+    }
     finally { fetching = false; }
   }
   el('executionMode').onchange = () => {
     dirty = true;
     const mode = el('executionMode').value;
-    el('modelRerank').disabled = mode === 'local'; if (mode === 'local') el('modelRerank').checked = false;
+    renderRerank(el('modelRerank').value);   // 새 실행 방식에서 쓸 수 없는 리랭커면 '사용 안 함'으로 바뀐다
     const choices = {...view.settings.choices};
     if (mode !== 'api' && view.hardware.local_ai_allowed) {
       const p = view.recommendation.placements;
@@ -114,12 +150,17 @@
     }
     renderRoles(choices); message('실행 방식 변경을 적용하세요.');
   };
-  el('modelRerank').onchange = () => { dirty = true; };
+  el('modelRerank').onchange = () => { dirty = true; updateRerankHint(); message('리랭킹 선택을 바꿨습니다. 변경 적용을 눌러 저장하세요.'); };
+  el('testRerank').onclick = async () => {
+    el('testRerank').disabled = true; message('리랭커 연결 확인 중…');
+    try { const r = await request('/api/models/test', {model_id: el('modelRerank').value}); message(`${r.model} · ${r.message} · ${number(r.resources?.wall_seconds)}초`, !r.ok); }
+    catch (e) { message(e.message, true); } finally { updateRerankHint(); }
+  };
   el('saveModels').onclick = async () => {
     el('saveModels').disabled = true;
     try {
       const choices = Object.fromEntries(Object.keys(roles).map(r => [r, el(`model-${r}`).value]));
-      view = await request('/api/models/settings', {mode: el('executionMode').value, choices, rerank: el('modelRerank').checked}, 'PUT');
+      view = await request('/api/models/settings', {mode: el('executionMode').value, choices, rerank: el('modelRerank').value}, 'PUT');
       dirty = false; await refresh(); window.reloadRagStatus?.(); message(view.database.ready ? '설정을 적용했습니다.' : '설정을 저장했습니다. 해당 임베딩 모델의 벡터DB를 생성하세요.');
     } catch (e) { message(e.message, true); }
     finally { el('saveModels').disabled = false; }
@@ -131,7 +172,7 @@
   };
   async function jobs() {
     try {
-      const data = await request('/api/models/jobs');
+      const data = await request('/api/models/jobs', undefined, 'GET', POLL_TIMEOUT_MS);
       window.taskHistory?.render(data);
       if (ocrJob) await pollOCR();
     } catch (e) { el('modelJobs').textContent = e.message; }
@@ -197,5 +238,8 @@
   document.querySelector('[data-tab="ocr"]').addEventListener('click', () => { if (!el('ocrDocument').value) documents(); });
   window.refreshModels = refresh; window.refreshModelJobs = jobs;
   refresh(); jobs(); documents();
-  setInterval(() => { if (!document.hidden) { refresh(); jobs(); } }, 5000);
+  const poll = () => { if (!document.hidden) { refresh(); jobs(); } };
+  setInterval(poll, POLL_MS);
+  // 숨겨진 탭은 갱신을 쉬므로, 다시 보일 때 오래된 화면(실패 표시 포함)을 바로 새로 고친다.
+  document.addEventListener('visibilitychange', poll);
 })();

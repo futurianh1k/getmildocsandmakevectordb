@@ -118,31 +118,49 @@ class FuriosaClient:
             await asyncio.gather(*(run(i) for i in range(0, len(texts), batch)))
         return out  # type: ignore[return-value]
 
-    def rerank(self, query: str, documents: list[str], workers: int = 20) -> list[float]:
-        """문서 1개씩 병렬 요청한다. 한 요청에 여러 문서를 넣으면 서버가 순차 처리해 문서당 ~0.8초씩 늘어난다."""
+    def rerank(self, query: str, documents: list[str], workers: int = 20, route: dict | None = None) -> list[float]:
+        """route: 웹 설정에서 고른 리랭커(model_control.rerank_route). 없으면 환경변수 설정을 쓴다.
+
+        - API: 문서 1개씩 병렬 요청한다. 한 요청에 여러 문서를 넣으면 서버가 순차 처리해 문서당 ~0.8초씩 늘어난다.
+        - 로컬 서버: 한 요청에 모두 넣는다. 서버가 GPU 에서 묶음으로 처리한다.
+        """
         if not documents:
             return []
+        base, model, headers = self.rerank_base, self.rerank_model, self.rerank_headers
+        if route is not None:
+            base, model = route["endpoint"].rstrip("/"), route["model"]
+            headers = {"Authorization": f"Bearer {route['api_key']}"} if route.get("api_key") else {}
+        batched = route is not None and route["provider"] != "api"
 
-        def one(doc: str) -> float:
+        def request(docs: list[str]) -> list[float]:
             for attempt in range(3):
                 started = time.perf_counter()
                 try:
-                    r = httpx.post(f"{self.rerank_base}/rerank", headers=self.rerank_headers, timeout=self.timeout,
-                                   json={"model": self.rerank_model, "query": query, "documents": [doc]})
+                    r = httpx.post(f"{base}/rerank", headers=headers, timeout=self.timeout,
+                                   json={"model": model, "query": query, "documents": docs})
                     r.raise_for_status()
                     data = r.json()
-                    self.metrics.record(operation="rerank", model=self.rerank_model, endpoint=self.rerank_base,
-                                        seconds=time.perf_counter() - started, usage=data.get("usage"),
-                                        characters=len(query) + len(doc), http_status=r.status_code)
-                    return data["results"][0]["relevance_score"]
+                    self.metrics.record(operation="rerank", model=model, endpoint=base,
+                                        seconds=time.perf_counter() - started, usage=data.get("usage"), items=len(docs),
+                                        characters=len(query) * len(docs) + sum(map(len, docs)), http_status=r.status_code)
+                    scores = {item["index"]: item["relevance_score"] for item in data["results"]}
+                    if set(scores) != set(range(len(docs))):
+                        raise ValueError("리랭커 응답에 빠지거나 겹친 문서가 있습니다.")
+                    return [scores[i] for i in range(len(docs))]
                 except (httpx.HTTPError, httpx.TimeoutException):
-                    self.metrics.record(operation="rerank", model=self.rerank_model, endpoint=self.rerank_base,
+                    self.metrics.record(operation="rerank", model=model, endpoint=base,
                                         seconds=time.perf_counter() - started, status="failed",
                                         http_status=r.status_code if 'r' in locals() else None)
                     if attempt == 2:
                         raise
                     time.sleep(1 + attempt)
-            return 0.0
+            return [0.0] * len(docs)
+
+        if batched:
+            return request(documents)
+
+        def one(doc: str) -> float:
+            return request([doc])[0]
 
         with ThreadPoolExecutor(min(workers, len(documents))) as ex:
             return list(ex.map(one, documents))
@@ -288,8 +306,10 @@ class Retriever:
 
     def search(self, query: str, k: int = 5, year: int | None = None, lang: str | None = "ko",
                content_types: list[str] | None = None, candidates: int = 40, rerank_top: int = 20,
-               rerank: bool | None = None, prefer_recent: bool = True, mode: str = "hybrid") -> list[dict]:
-        """mode: hybrid(벡터+BM25) | dense(벡터만) | bm25(키워드만)"""
+               rerank: bool | dict | None = None, prefer_recent: bool = True, mode: str = "hybrid") -> list[dict]:
+        """mode: hybrid(벡터+BM25) | dense(벡터만) | bm25(키워드만)
+        rerank: True/False, 또는 웹 설정에서 고른 리랭커 경로(dict). None 이면 환경변수 설정을 따른다."""
+        rerank_route = rerank if isinstance(rerank, dict) else None
         if rerank is None:
             rerank = self.client.rerank_enabled
         if year is None:
@@ -341,7 +361,7 @@ class Retriever:
 
         if rerank and results:
             docs = [f"[{r.get('title', '')} | {r.get('section_path', '')}]\n{r['text']}" for r in results]
-            for r, s in zip(results, self.client.rerank(query, docs)):
+            for r, s in zip(results, self.client.rerank(query, docs, route=rerank_route)):
                 r["rerank"] = s
             key = "rerank"
         else:

@@ -11,15 +11,19 @@ import threading
 import uuid
 from datetime import datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import FastAPI, HTTPException, Response
-from fastapi.responses import FileResponse, HTMLResponse
+from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
 import bm25_store
+import chat_history
+import manifest
+import rag_settings
 import security
+from crawl_policy import build_policy
 from crawler import run_crawl
 from llm import test_llm
 from models import CrawlConfig, DEFAULT_LLM_API_KEY, DEFAULT_LLM_ENDPOINT, DEFAULT_LLM_MODEL
@@ -36,6 +40,10 @@ app.middleware("http")(security.auth_middleware)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 from model_api import router as model_router
 app.include_router(model_router)
+from history_api import router as history_router
+app.include_router(history_router)
+from eval_api import router as eval_router
+app.include_router(eval_router)
 
 
 class StartRequest(BaseModel):
@@ -209,6 +217,11 @@ async def _run_job(job: Job):
             "counters": job.progress, "resources": timer.finish(), "error": job.error,
             "llm_enabled": job.config.use_llm, "model_tokens": 0 if not job.config.use_llm else None})
         persist_crawl(job)
+        try:
+            # 전역 매니페스트(중복·개정판)를 새 수집분까지 반영해 다시 만든다. 실패해도 수집 결과는 유지한다.
+            await asyncio.to_thread(manifest.write_manifest, BASE_DIR / "data")
+        except Exception:  # 매니페스트는 다시 만들 수 있다. 어떤 오류든 수집 결과에는 영향을 주지 않는다.
+            logger.exception("전역 매니페스트 갱신 실패")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -251,6 +264,10 @@ async def start_job(req: StartRequest):
         output_root = security.resolve_output_root(req.output_root, BASE_DIR / "data")
         if req.use_llm and not req.use_selected_model:
             security.validate_llm_endpoint(req.llm_endpoint, await asyncio.to_thread(security.allowed_llm_endpoints))
+        # 시작 주소가 robots.txt 등으로 막혀 있으면 작업을 만들기 전에 알려 준다.
+        allowed = await build_policy(req.delay_sec).check(req.start_url)
+        if not allowed.allowed:
+            raise ValueError(f"수집 정책 차단: {allowed.reason}")
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     cfg = CrawlConfig(**values)
@@ -446,35 +463,149 @@ def _safe(fn):
 
 class AskRequest(BaseModel):
     question: str = Field(min_length=2, max_length=500)
-    k: int = Field(6, ge=1, le=10)
+    # 근거 수. 생략하면 관리자 설정의 형식별 근거 수를 쓴다.
+    k: int | None = Field(None, ge=1, le=20)
     year: int | None = None
+    style: Literal["report", "brief"] = "report"
+    # 한 화면에서 이어진 질문을 묶는 값(대화 기록 분석용). 브라우저가 만든다.
+    session_id: str = Field("", max_length=64, pattern=r"^[A-Za-z0-9_-]*$")
+
+
+def _ask_runtime(style: str):
+    """질문에 쓸 검색 엔진과 모델 경로. 준비되지 않은 것이 있으면 ValueError/HTTPException 으로 알린다."""
+    from model_control import control
+    settings = control.settings()
+    routes = {role: control.route(role, settings, require_ready=role != "vision") for role in ("embedding", "chat", "vision")}
+    database = control.database(routes["embedding"])
+    if not database["ready"]:
+        raise HTTPException(409, "선택한 임베딩 모델의 벡터DB가 없습니다. 장비·모델 탭에서 벡터DB를 생성하세요.")
+    local_answer = any(routes[r]["provider"] != "api" for r in ("chat", "vision"))
+    # 리랭커를 골랐는데 준비되지 않았으면 조용히 건너뛰지 않고 알린다(ValueError → 400).
+    reranker = control.rerank_route(settings)
+    # 답변 길이·근거 수·근거당 글자 수 등은 관리자 설정(rag_settings)에서 온다. 로컬 모델의 문맥은 8,192토큰이라
+    # 기본값은 실측(근거 8개×700자가 약 2,900토큰)에 맞춰 보고서에 근거당 1,000자를 준다.
+    runtime = {**routes, "rerank": reranker or False, "database": database.get("path", ""),
+               **rag_settings.runtime_values(rag_settings.store.load(), style, local_answer)}
+    return _get_managed_engine(routes["embedding"], database), runtime
+
+
+def _decorate(result: dict, runtime: dict) -> dict:
+    """화면이 쓰는 값을 덧붙인다: 도표 이미지 주소, 사용한 리랭커."""
+    sources = [{**s, "image_url": f"/api/figures/{s['figure_id']}" if s.get("figure_id") else ""}
+               for s in result.get("sources", [])]
+    return {**result, "sources": sources, "reranker": runtime["rerank"]["model"] if runtime["rerank"] else ""}
+
+
+ANSWER_FAILED = "답변 생성에 실패했습니다. 모델 서버 상태를 확인하세요."
+
+
+def _remember(req: AskRequest, runtime: dict, result: dict | None, error: str = "") -> str:
+    """질문과 답을 대화 기록에 남긴다. 기록에 실패해도 답변은 그대로 나간다."""
+    request = {"question": req.question.strip(), "year": req.year, "style": req.style, "k": req.k or runtime.get("k"),
+               "session_id": req.session_id}
+    try:
+        return chat_history.store.record(request, result, runtime, error)
+    except Exception:
+        logger.exception("대화 기록 저장 실패")
+        return ""
 
 
 @app.post("/api/ask")
 async def ask(req: AskRequest):
-    from model_control import control
-    def prepare():
-        settings = control.settings()
-        routes = {role: control.route(role, settings, require_ready=role != "vision") for role in ("embedding", "chat", "vision")}
-        database = control.database(routes["embedding"])
-        if not database["ready"]:
-            raise HTTPException(409, "선택한 임베딩 모델의 벡터DB가 없습니다. 장비·모델 탭에서 벡터DB를 생성하세요.")
-        local_answer = any(routes[r]["provider"] != "api" for r in ("chat", "vision"))
-        runtime = {**routes, "rerank": settings["rerank"], "context_chars": 700 if local_answer else 1100, "max_tokens": 1500}
-        return _get_managed_engine(routes["embedding"], database), runtime
     try:
-        engine, runtime = await asyncio.to_thread(prepare)
-        res = await asyncio.to_thread(engine.answer, req.question.strip(), req.k, req.year, True, runtime)
+        engine, runtime = await asyncio.to_thread(_ask_runtime, req.style)
     except HTTPException:
         raise
     except ValueError as e:
         raise HTTPException(400, str(e)) from e
     except Exception:
+        logger.exception("질의응답 준비 실패")
+        await asyncio.to_thread(_remember, req, {}, None, ANSWER_FAILED)
+        raise HTTPException(502, ANSWER_FAILED)
+    try:
+        res = await asyncio.to_thread(engine.answer, req.question.strip(), req.k or runtime["k"], req.year, True, runtime, req.style)
+    except ValueError as e:
+        await asyncio.to_thread(_remember, req, runtime, None, str(e))
+        raise HTTPException(400, str(e)) from e
+    except Exception:
         logger.exception("질의응답 처리 실패")
-        raise HTTPException(502, "답변 생성에 실패했습니다. 모델 서버 상태를 확인하세요.")
-    for s in res["sources"]:
-        s["image_url"] = f"/api/figures/{s['figure_id']}" if s.get("figure_id") else ""
-    return res
+        await asyncio.to_thread(_remember, req, runtime, None, ANSWER_FAILED)
+        raise HTTPException(502, ANSWER_FAILED)
+    res = _decorate(res, runtime)
+    return {**res, "history_id": await asyncio.to_thread(_remember, req, runtime, res)}
+
+
+def _sse(event: str, data: dict) -> str:
+    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+
+
+@app.post("/api/ask/stream")
+async def ask_stream(req: AskRequest):
+    """답변을 생성되는 대로 보낸다(Server-Sent Events): sources → delta… → done, 실패하면 error."""
+    try:
+        engine, runtime = await asyncio.to_thread(_ask_runtime, req.style)
+    except HTTPException:
+        raise
+    except ValueError as e:
+        raise HTTPException(400, str(e)) from e
+
+    def events():
+        try:
+            for event in engine.answer_stream(req.question.strip(), req.k or runtime["k"], req.year, True, runtime, req.style):
+                name = event["event"]
+                body = {k: v for k, v in event.items() if k != "event"}
+                if name in {"sources", "done"}:
+                    body = _decorate(body, runtime)
+                if name == "done":
+                    body = {**body, "history_id": _remember(req, runtime, body)}
+                yield _sse(name, body)
+        except ValueError as e:
+            _remember(req, runtime, None, str(e))
+            yield _sse("error", {"detail": str(e)})
+        except Exception:
+            logger.exception("질의응답 처리 실패")
+            _remember(req, runtime, None, ANSWER_FAILED)
+            yield _sse("error", {"detail": ANSWER_FAILED})
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
+
+
+def _answer_models() -> dict:
+    """지금 답변에 쓰는 모델이 로컬인지와 그 문맥 크기. 모델 설정에 문제가 있으면 모르는 것으로 둔다."""
+    from model_control import control
+    settings = control.settings()
+    routes = [_safe(lambda role=role: control.route(role, settings, require_ready=False)) for role in ("chat", "vision")]
+    chat_route = routes[0] or {}
+    return {"local": any(r and r["provider"] != "api" for r in routes),
+            "context_tokens": chat_route.get("context"), "chat_model": chat_route.get("model", "")}
+
+
+def _rag_settings_view() -> dict:
+    from rag_answer import STYLES
+    settings, models = rag_settings.store.load(), _answer_models()
+    return {"settings": settings.model_dump(), "defaults": rag_settings.RagSettings().model_dump(),
+            "customized": rag_settings.store.customized(), "problem": rag_settings.store.problem(), "fields": rag_settings.field_specs(), "models": models,
+            "budget": rag_settings.budget(settings, local=models["local"], context_tokens=models["context_tokens"],
+                                          prompt_chars={style: len(prompt) for style, prompt in STYLES.items()})}
+
+
+@app.get("/api/rag/settings")
+async def get_rag_settings():
+    return await asyncio.to_thread(_rag_settings_view)
+
+
+@app.put("/api/rag/settings")
+async def save_rag_settings(req: rag_settings.RagSettings):
+    """값의 범위와 서로 맞는지는 RagSettings 가 검사한다(어긋나면 422). 다음 질문부터 적용된다."""
+    await asyncio.to_thread(rag_settings.store.save, req)
+    return await asyncio.to_thread(_rag_settings_view)
+
+
+@app.delete("/api/rag/settings")
+async def reset_rag_settings():
+    await asyncio.to_thread(rag_settings.store.reset)
+    return await asyncio.to_thread(_rag_settings_view)
 
 
 @app.get("/api/figures/{figure_id}")
