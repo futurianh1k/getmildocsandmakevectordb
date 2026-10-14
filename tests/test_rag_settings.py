@@ -10,6 +10,7 @@ from pydantic import ValidationError
 import ai_transport
 import app as app_mod
 import ask_api
+import rag_answer
 import rag_settings
 from performance import UsageMetrics
 from rag_settings import RagSettings, RagSettingsStore
@@ -120,11 +121,28 @@ def test_trend_question_uses_the_tuned_pool(monkeypatch):
     res = eng.answer("병사 봉급은 어떻게 변해왔나?", k=2, runtime=runtime(tuning=tuning), style="report")
     assert eng.retriever.calls[0]["k"] == 12
     assert len(res["sources"]) == 3 and len({s["chunk_id"] for s in res["sources"]}) == 3
-    assert [s["year"] for s in res["sources"]] == sorted(s["year"] for s in res["sources"])
+
+
+def test_trend_question_prefers_and_lists_the_newest_editions_first(monkeypatch):
+    """'최신판 우선'은 추이 질문에도 적용된다. 최신판 가산을 켠 채 고르고, [1]번이 가장 최근 판이다."""
+    answered(monkeypatch)
+    tuning = RagSettings(trend_pool=12, trend_per_document=1, trend_min_sources=3)
+    # 검색 결과(점수순)에 연도가 섞여 있다. 리랭커를 쓰면 최신판 가산이 있어도 점수순이 연도순과 다를 수 있다.
+    hits = [hit(n, document_id=f"d{year}", year=year) for n, year in enumerate([2018, 2026, 2014, 2022, 2024])]
+    eng = engine(hits)
+    res = eng.answer("병사 봉급은 어떻게 변해왔나?", k=2, runtime=runtime(tuning=tuning), style="report")
+    assert eng.retriever.calls[0].get("prefer_recent", True) is True
+    assert [s["year"] for s in res["sources"]] == [2026, 2018, 2014]      # 점수 상위 3개를 고른 뒤 최신판부터
+    assert [s["n"] for s in res["sources"]] == [1, 2, 3]
+
+
+def test_the_prompt_asks_for_the_newest_material_first():
+    for style in ("brief", "report"):
+        assert "최신 자료부터" in rag_answer.system_prompt(style)
 
 
 def test_trend_question_reads_every_year_as_text_with_the_chat_model(monkeypatch, tmp_path):
-    """연도순으로 늘어놓은 근거의 1번은 가장 오래된 판이다. 그 표 이미지 한 장만 붙이면 답이 그 해에서 멈춘다."""
+    """추이 질문은 여러 판의 표를 함께 읽어야 한다. 1번 판의 표 이미지 한 장만 붙이면 답이 그 해에서 멈춘다."""
     seen = []
 
     def fake_chat(route, messages, max_tokens, metrics, operation="chat"):

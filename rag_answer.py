@@ -42,7 +42,7 @@ SYSTEM_PROMPT = """너는 국방부 정책자료(국방백서 등)를 근거로 
 3. 수치·날짜·고유명사는 근거에 적힌 그대로 쓴다. 표에 같은 항목의 값이 여러 열로 있으면(예: 본예산/추경예산) 열 이름과 함께 모두 제시한다.
    수치가 가리키는 대상도 근거 그대로 쓴다. 예: 근거가 '전차와 장갑차 6,900여 대'면 '전차 6,900여 대'로 바꾸지 않는다.
    질문한 대상의 수치가 어떤 연도 자료에 따로 없으면 그 연도는 빼거나 '해당 자료에 별도 수치 없음'이라고 쓴다.
-4. 근거끼리 내용이 다르면(예: 발간 연도가 다른 백서) 출처별로 나눠 제시한다.
+4. 근거끼리 내용이 다르면(예: 발간 연도가 다른 백서) 출처별로 나눠 제시한다. 여러 연도의 자료는 최신 자료부터 제시한다.
 5. 도표 이미지가 함께 주어지면 직접 확인해 답한다.
    - 수치·명칭은 근거의 '(원본 글자)'가 가장 정확하다(PDF에서 그대로 뽑은 글자). 이미지의 작은 글씨보다 이것을 따른다.
    - 상하 관계·배치·분류는 이미지를 따른다. 도표 설명 문장과 이미지가 다르면 이미지가 맞다.
@@ -249,15 +249,17 @@ class AnswerEngine:
         t0 = time.time()
         trend = year is None and bool(TREND_RE.search(question))
         if trend:
-            # 같은 문서(판)에서 몇 개씩만 골라 여러 연도의 근거가 들어오게 한다
-            pool = self.retriever.search(question, k=tuning.trend_pool, year=year, prefer_recent=False, **search)
+            # 같은 문서(판)에서 몇 개씩만 골라 여러 연도의 근거가 들어오게 한다. 고르는 순서는 일반 질문처럼
+            # 최신판 우선이라, 근거 수가 모자라면 오래된 판부터 빠진다.
+            pool = self.retriever.search(question, k=tuning.trend_pool, year=year, **search)
             per_doc: dict[str, int] = {}
             hits = []
             for h in pool:
                 if per_doc.get(h.get("document_id"), 0) < tuning.trend_per_document:
                     per_doc[h.get("document_id")] = per_doc.get(h.get("document_id"), 0) + 1
                     hits.append(h)
-            hits = sorted(hits[: max(k, tuning.trend_min_sources)], key=lambda h: (h.get("year") or 0))  # 연도순으로 제시
+            # 최신판부터 제시한다([1]이 가장 최근 판). 같은 판 안에서는 점수순을 지킨다.
+            hits = sorted(hits[: max(k, tuning.trend_min_sources)], key=lambda h: -(h.get("year") or 0))
         else:
             # 깨진 근거를 빼고도 k개가 남도록 조금 더 가져온다.
             hits = self.retriever.search(question, k=k + tuning.spare_hits, year=year, **search)
@@ -291,7 +293,7 @@ class AnswerEngine:
         figs = [s for s in sources[:3] if s["figure_id"] and (s["n"] == 1 or s["score"] >= tuning.figure_score_min)]
         figs = figs[:1 if runtime and runtime["vision"]["provider"] != "api" else MAX_IMAGES] if use_vlm else []
         if trend:
-            # 추이 질문의 근거는 연도순이라 1번이 가장 오래된 판이다. 그 이미지 한 장을 붙이면 답이 그 해에서 멈춘다.
+            # 추이 질문은 여러 판을 견줘야 한다. 1번 판의 이미지 한 장을 붙이면 답이 그 해에서 멈추므로
             # 여러 판의 표를 글로 함께 읽게 한다.
             figs = []
         user_text = f"[근거]\n{context}\n\n[질문]\n{question}"
