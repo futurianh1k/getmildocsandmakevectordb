@@ -114,7 +114,8 @@ class AccountStore:
         self._has_users = False
 
     def _connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
+        if not self._ready:
+            self.path.parent.mkdir(parents=True, exist_ok=True)
         connection = sqlite3.connect(self.path, timeout=10)
         connection.row_factory = sqlite3.Row
         if not self._ready:
@@ -316,6 +317,8 @@ def main(argv: list[str] | None = None) -> None:
             return
         if args.command == "add":
             check_username(args.username)
+            if not args.admin and not store.has_users():
+                raise ValueError("첫 계정은 관리자여야 합니다(--admin). 관리자가 없으면 웹에서 회원을 관리할 수 없습니다.")
             user = store.create(args.username, _ask_password(), "admin" if args.admin else "user")
             print(f"계정을 만들었습니다: {user['username']} ({'관리자' if user['role'] == 'admin' else '일반'})")
             return

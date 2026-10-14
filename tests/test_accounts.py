@@ -301,7 +301,7 @@ def test_users_cannot_write_training_answers_and_only_see_what_asking_needs(site
     admin.put(f"/api/history/{mine}/feedback", json={"rating": "down", "corrected_answer": "관리자가 고친 답"})
     user.put(f"/api/history/{mine}/feedback", json={"rating": "up", "note": "좋다", "corrected_answer": "유저가 심은 답"})
     saved = isolated_chat_history.get(mine)
-    assert (saved["rating"], saved["feedback_note"], saved["corrected_answer"]) == (1, "좋다", "관리자가 고친 답")
+    assert (saved["rating"], saved["corrected_answer"], saved["user_rating"], saved["user_note"]) == (-1, "관리자가 고친 답", 1, "좋다")
     assert "database" not in user.get("/api/rag/status").json() and "database" in admin.get("/api/rag/status").json()
     assert user.get("/openapi.json").status_code == 404 and user.get("/docs").status_code == 404
     assert user.get("/api/openapi.json").status_code == 403 and admin.get("/api/openapi.json").status_code == 200
@@ -377,7 +377,7 @@ def test_a_user_clearing_their_rating_keeps_the_admins_corrected_answer(site, is
     admin.put(f"/api/history/{mine}/feedback", json={"rating": "down", "note": "수치가 틀림", "corrected_answer": "관리자가 고친 답"})
     assert user.put(f"/api/history/{mine}/feedback", json={"rating": None}).json() == {"id": mine, "rating": None}
     saved = isolated_chat_history.get(mine)
-    assert (saved["rating"], saved["feedback_note"], saved["corrected_answer"]) == (None, "", "관리자가 고친 답")
+    assert (saved["rating"], saved["feedback_note"], saved["corrected_answer"]) == (-1, "수치가 틀림", "관리자가 고친 답")
     admin.put(f"/api/history/{mine}/feedback", json={"rating": None})        # 관리자가 지우면 고친 답도 지워진다
     assert isolated_chat_history.get(mine)["corrected_answer"] == ""
 
@@ -392,3 +392,47 @@ def test_writes_from_another_site_are_refused(stub, headers, status):
     client = TestClient(app_mod.app)
     assert client.post("/api/ask", json={"question": "병력 규모는?"}, headers=headers).status_code == status
     assert client.get("/api/rag/status", headers=headers).status_code == 200      # 읽기는 응답을 다른 사이트가 볼 수 없다
+
+
+# ---- 질문자 평가와 관리자 검수는 따로 남는다 --------------------------------
+
+def test_user_and_admin_ratings_are_kept_apart(site, isolated_chat_history):
+    user, admin = site("user1"), site("admin")
+    mine = user.post("/api/ask", json={"question": "병력 규모는?"}).json()["history_id"]
+    admin.put(f"/api/history/{mine}/feedback", json={"rating": "down", "note": "수치가 틀림", "corrected_answer": "관리자가 고친 답"})
+    assert user.put(f"/api/history/{mine}/feedback", json={"rating": "up", "note": "도움이 됐다"}).json() == {"id": mine, "rating": 1}
+    saved = isolated_chat_history.get(mine)
+    assert (saved["rating"], saved["feedback_note"], saved["corrected_answer"]) == (-1, "수치가 틀림", "관리자가 고친 답")
+    assert (saved["user_rating"], saved["user_note"]) == (1, "도움이 됐다") and saved["user_feedback_at"]
+    admin.put(f"/api/history/{mine}/feedback", json={"rating": None})
+    assert isolated_chat_history.get(mine)["user_rating"] == 1          # 관리자가 검수를 지워도 질문자 평가는 남는다
+    assert user.put(f"/api/history/{mine}/feedback", json={"rating": None}).status_code == 200
+    saved = isolated_chat_history.get(mine)
+    assert (saved["user_rating"], saved["user_note"], saved["user_feedback_at"]) == (None, "", "")
+
+
+def test_admin_review_wins_over_the_askers_rating_for_lists_stats_and_training(site, isolated_chat_history):
+    user, admin = site("user1"), site("admin")
+    disliked, reviewed, liked = (user.post("/api/ask", json={"question": f"질문 {i}"}).json()["history_id"] for i in range(3))
+    user.put(f"/api/history/{disliked}/feedback", json={"rating": "down"})
+    user.put(f"/api/history/{reviewed}/feedback", json={"rating": "down"})
+    admin.put(f"/api/history/{reviewed}/feedback", json={"rating": "up"})
+    user.put(f"/api/history/{liked}/feedback", json={"rating": "up"})
+    down = {t["id"]: t for t in admin.get("/api/history?rating=down").json()["items"]}
+    assert set(down) == {disliked} and down[disliked]["user_rating"] == -1 and down[disliked]["rating"] is None
+    assert {t["id"] for t in admin.get("/api/history?rating=up").json()["items"]} == {reviewed, liked}
+    stats = admin.get("/api/history/stats").json()
+    assert (stats["rated_up"], stats["rated_down"], stats["user_rated_up"], stats["user_rated_down"]) == (2, 1, 1, 2)
+    import chat_history
+    turns = {i: isolated_chat_history.get(i) for i in (disliked, reviewed, liked)}
+    assert {i for i, t in turns.items() if chat_history.usable_for_training({**t, "status": "answered"}, approved_only=True)} == {reviewed, liked}
+
+
+def test_cli_refuses_a_first_account_that_is_not_an_admin(isolated_accounts, monkeypatch):
+    monkeypatch.setattr(accounts.getpass, "getpass", lambda prompt="": PASSWORD)
+    with pytest.raises(SystemExit, match="관리자"):
+        accounts.main(["add", "user1"])
+    assert not isolated_accounts.has_users()
+    accounts.main(["add", "admin", "--admin"])
+    accounts.main(["add", "user1"])
+    assert isolated_accounts.by_name("user1")["role"] == "user"

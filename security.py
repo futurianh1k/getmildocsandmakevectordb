@@ -1,6 +1,7 @@
 """웹 API 보호: 토큰 인증, 쓰기 경로·크롤 URL·LLM 엔드포인트 검증."""
 from __future__ import annotations
 
+import asyncio
 import hmac
 import os
 import re
@@ -106,7 +107,8 @@ async def auth_middleware(request: Request, call_next):
         # 쿠키는 SameSite=Strict 라 따라오지 않지만, 계정 없는 로컬 설치는 쿠키 없이도 관리자다.
         if request.method not in SAFE_METHODS and not same_origin(request):
             return JSONResponse({"detail": "다른 사이트에서 보낸 요청은 받지 않습니다."}, status_code=403)
-        who = principal(request)
+        # 세션 확인은 SQLite 를 읽는다. 이벤트 루프에서 돌리면 스트리밍 답변 등 다른 요청이 그동안 멈춘다.
+        who = await asyncio.to_thread(principal, request)
         request.state.principal = who
         if path not in PUBLIC_API_PATHS:
             if who is None:

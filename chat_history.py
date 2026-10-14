@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 ROOT = Path(__file__).resolve().parent
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
 RATINGS = {"up": 1, "down": -1}
 STATUSES = ("answered", "not_found", "error")
 EXPORT_FORMATS = ("records", "training")
@@ -26,8 +26,10 @@ SOURCE_FIELDS = ("n", "chunk_id", "title", "edition", "year", "page_start", "pag
                  "visual_type", "score", "text", "label", "source_url", "figure_id")
 RESULT_FIELDS = ("cited", "used_images", "unverified", "weak_citations", "unreadable_sources", "truncated", "trend", "timing")
 SUMMARY_COLUMNS = ("id", "created_at", "session_id", "question", "year", "style", "status", "model", "seconds",
-                   "n_sources", "n_cited", "n_unverified", "n_weak", "truncated", "rating", "username", "user_id")
-FEEDBACK_COLUMNS = ("feedback_note", "corrected_answer", "feedback_at")
+                   "n_sources", "n_cited", "n_unverified", "n_weak", "truncated", "rating", "username", "user_id", "user_rating")
+FEEDBACK_COLUMNS = ("feedback_note", "corrected_answer", "feedback_at", "user_note", "user_feedback_at")
+# 목록·통계·학습용 내보내기가 쓰는 평가: 관리자의 검수가 있으면 그것, 없으면 질문한 사람의 평가.
+EFFECTIVE_RATING = "COALESCE(rating, user_rating)"
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS turns (
     id TEXT PRIMARY KEY,
@@ -57,7 +59,11 @@ MIGRATIONS = {2: ("ALTER TABLE turns ADD COLUMN rating INTEGER", "ALTER TABLE tu
               # 3: 질문한 계정(로그인을 쓰지 않는 설치에서는 빈 값)
               3: ("ALTER TABLE turns ADD COLUMN username TEXT NOT NULL DEFAULT ''",),
               # 4: 계정 id. 이름은 지운 뒤 다시 만들 수 있어 소유자 확인에는 id 를 쓴다.
-              4: ("ALTER TABLE turns ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",)}
+              4: ("ALTER TABLE turns ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",),
+              # 5: 질문한 사람의 평가. rating·feedback_note·corrected_answer 는 관리자의 검수로만 쓴다.
+              #    이전 기록의 평가는 누가 남겼는지 알 수 없어 그대로 관리자 칸에 둔다.
+              5: ("ALTER TABLE turns ADD COLUMN user_rating INTEGER", "ALTER TABLE turns ADD COLUMN user_note TEXT NOT NULL DEFAULT ''",
+                  "ALTER TABLE turns ADD COLUMN user_feedback_at TEXT NOT NULL DEFAULT ''")}
 
 
 def enabled() -> bool:
@@ -129,7 +135,7 @@ class ChatHistoryStore:
         return turn_id
 
     def feedback(self, turn_id: str, rating: int | None, note: str = "", corrected_answer: str = "") -> bool:
-        """사람의 평가를 남긴다. rating 이 None 이면 평가를 지운다(사유와 고친 답도 함께)."""
+        """관리자의 검수를 남긴다. rating 이 None 이면 검수를 지운다(사유와 고친 답도 함께). 질문자 평가는 그대로 둔다."""
         if rating is None:
             values = (None, "", "", "")
         else:
@@ -139,10 +145,10 @@ class ChatHistoryStore:
                               (*values, turn_id)).rowcount > 0
 
     def rate(self, turn_id: str, rating: int | None, note: str = "") -> bool:
-        """질문한 사람의 평가(좋은 답/아쉬운 답과 사유)만 바꾼다. 관리자가 적은 고친 답은 건드리지 않는다."""
+        """질문한 사람의 평가(좋은 답/아쉬운 답과 사유). 관리자의 검수 칸은 건드리지 않는다."""
         stamp = "" if rating is None else datetime.now(timezone.utc).isoformat(timespec="seconds")
         with closing(self._connect()) as db, db:
-            return db.execute("UPDATE turns SET rating = ?, feedback_note = ?, feedback_at = ? WHERE id = ?",
+            return db.execute("UPDATE turns SET user_rating = ?, user_note = ?, user_feedback_at = ? WHERE id = ?",
                               (rating, "" if rating is None else note.strip(), stamp, turn_id)).rowcount > 0
 
     @staticmethod
@@ -156,7 +162,7 @@ class ChatHistoryStore:
         return self._full(row) if row else None
 
     def list(self, limit: int = 50, offset: int = 0, query: str = "", status: str = "", rating: str = "") -> dict:
-        """최신순 목록(요약). query 는 질문과 답변 글에서 찾는다. rating: up / down / unrated."""
+        """최신순 목록(요약). query 는 질문과 답변 글에서 찾는다. rating: up / down / unrated(관리자 검수가 우선)."""
         where, values = [], []
         if query.strip():
             where.append("(question LIKE ? ESCAPE '\\' OR answer LIKE ? ESCAPE '\\')")
@@ -165,9 +171,9 @@ class ChatHistoryStore:
             where.append("status = ?")
             values.append(status)
         if rating == "unrated":
-            where.append("rating IS NULL")
+            where.append(f"{EFFECTIVE_RATING} IS NULL")
         elif rating:
-            where.append("rating = ?")
+            where.append(f"{EFFECTIVE_RATING} = ?")
             values.append(RATINGS[rating])
         clause = f" WHERE {' AND '.join(where)}" if where else ""
         with closing(self._connect()) as db:
@@ -183,10 +189,12 @@ class ChatHistoryStore:
 
     def stats(self) -> dict:
         with closing(self._connect()) as db:
-            total, sessions, unverified, weak, truncated, seconds, up, down, corrected = db.execute(
+            total, sessions, unverified, weak, truncated, seconds, up, down, corrected, user_up, user_down = db.execute(
                 "SELECT COUNT(*), COUNT(DISTINCT NULLIF(session_id, '')), COALESCE(SUM(n_unverified > 0), 0), "
-                "COALESCE(SUM(n_weak > 0), 0), COALESCE(SUM(truncated), 0), AVG(seconds), COALESCE(SUM(rating = 1), 0), "
-                "COALESCE(SUM(rating = -1), 0), COALESCE(SUM(corrected_answer != ''), 0) FROM turns").fetchone()
+                "COALESCE(SUM(n_weak > 0), 0), COALESCE(SUM(truncated), 0), AVG(seconds), "
+                f"COALESCE(SUM({EFFECTIVE_RATING} = 1), 0), "
+                f"COALESCE(SUM({EFFECTIVE_RATING} = -1), 0), COALESCE(SUM(corrected_answer != ''), 0), "
+                "COALESCE(SUM(user_rating = 1), 0), COALESCE(SUM(user_rating = -1), 0) FROM turns").fetchone()
             by_status = dict(db.execute("SELECT status, COUNT(*) FROM turns GROUP BY status").fetchall())
             by_model = dict(db.execute("SELECT model, COUNT(*) FROM turns WHERE model != '' GROUP BY model ORDER BY 2 DESC").fetchall())
             by_day = db.execute("SELECT substr(created_at, 1, 10) AS day, COUNT(*) AS count FROM turns GROUP BY day "
@@ -194,7 +202,7 @@ class ChatHistoryStore:
         return {"total": total, "sessions": sessions, "by_status": {s: by_status[s] for s in STATUSES if s in by_status},
                 "by_model": by_model, "with_unverified_numbers": unverified, "with_weak_citations": weak, "truncated": truncated,
                 "average_seconds": round(seconds, 2) if seconds is not None else None,
-                "rated_up": up, "rated_down": down, "corrected": corrected,
+                "rated_up": up, "rated_down": down, "corrected": corrected, "user_rated_up": user_up, "user_rated_down": user_down,
                 "by_day": [dict(r) for r in by_day], "recording": enabled()}
 
     def export(self, kind: str = "records", approved_only: bool = False) -> Iterator[str]:
@@ -219,9 +227,14 @@ class ChatHistoryStore:
 def usable_for_training(turn: dict, approved_only: bool = False) -> bool:
     if turn["corrected_answer"]:
         return bool(turn["sources"])
-    if turn["status"] != "answered" or turn["rating"] == -1:
+    rating = effective_rating(turn)
+    if turn["status"] != "answered" or rating == -1:
         return False
-    return turn["rating"] == 1 or not approved_only
+    return rating == 1 or not approved_only
+
+
+def effective_rating(turn: dict) -> int | None:
+    return turn["rating"] if turn["rating"] is not None else turn.get("user_rating")
 
 
 def training_example(turn: dict) -> dict[str, Any]:
@@ -233,7 +246,7 @@ def training_example(turn: dict) -> dict[str, Any]:
     texts = fit_context([s["text"] for s in sources], limit)
     context = "\n\n".join(f"{s['label']}\n{text}" for s, text in zip(sources, texts))
     return {"id": turn["id"], "created_at": turn["created_at"], "model": turn["model"],
-            "rating": turn["rating"], "corrected": bool(turn["corrected_answer"]),
+            "rating": effective_rating(turn), "corrected": bool(turn["corrected_answer"]),
             "messages": [{"role": "system", "content": system_prompt(turn["style"])},
                          {"role": "user", "content": f"[근거]\n{context}\n\n[질문]\n{turn['question']}"},
                          {"role": "assistant", "content": turn["corrected_answer"] or turn["answer"]}]}

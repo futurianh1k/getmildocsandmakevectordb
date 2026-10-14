@@ -171,3 +171,18 @@ def test_history_api_requires_the_token_when_configured(stub, monkeypatch):
 def test_session_id_is_validated(stub):
     client = stub(StubEngine())
     assert client.post("/api/ask", json={"question": "병력 규모는?", "session_id": "bad id!"}).status_code == 422
+
+
+def test_old_databases_gain_the_askers_rating_columns(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(chat_history.SCHEMA_V1)
+        for version in range(2, 5):
+            for statement in chat_history.MIGRATIONS[version]:
+                db.execute(statement)
+        db.execute("PRAGMA user_version=4")
+        db.execute("INSERT INTO turns (id, created_at, session_id, question, status, answer, record, rating) "
+                   "VALUES ('t1', '2026-10-01T00:00:00+00:00', '', '질문', 'answered', '답', '{\"sources\": []}', 1)")
+    turn = chat_history.ChatHistoryStore(path).get("t1")
+    assert (turn["rating"], turn["user_rating"], turn["user_note"]) == (1, None, "")

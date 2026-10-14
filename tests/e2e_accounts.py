@@ -125,7 +125,7 @@ def main():
             assert user.evaluate("fetch('/api/users').then(r => r.status)") == 403
             shot(user, "3-user")
             turn = chat_history.store.list()["items"][0]
-            assert (turn["username"], turn["rating"]) == ("soldier1", 1)
+            assert (turn["username"], turn["rating"], turn["user_rating"]) == ("soldier1", None, 1)   # 질문자 평가는 관리자 검수와 따로 남는다
 
             # 5. 관리자는 누가 물었는지 대화 기록에서 본다. 유저를 정지하면 그 화면은 바로 로그인으로 돌아간다.
             page.click('[data-tab="history"]')

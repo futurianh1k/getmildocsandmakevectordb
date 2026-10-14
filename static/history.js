@@ -20,8 +20,11 @@
     if (t.n_unverified) out.push(`확인 안 된 수치 ${t.n_unverified}`);
     if (t.n_weak) out.push(`약한 인용 ${t.n_weak}`);
     if (t.truncated) out.push('길이 상한에서 끊김');
-    if (t.rating === 1) out.push('평가: 좋은 답');
-    if (t.rating === -1) out.push(t.corrected || t.corrected_answer ? '평가: 아쉬운 답(고친 답 있음)' : '평가: 아쉬운 답');
+    if (t.rating === 1) out.push('검수: 좋은 답');
+    if (t.rating === -1) out.push(t.corrected || t.corrected_answer ? '검수: 아쉬운 답(고친 답 있음)' : '검수: 아쉬운 답');
+    // 질문한 사람의 평가는 관리자 검수와 따로 남는다. 검수 전이면 이것을 보고 고칠 답을 고른다.
+    if (t.user_rating === 1) out.push('질문자: 좋은 답');
+    if (t.user_rating === -1) out.push('질문자: 아쉬운 답');
     return out;
   }
 
@@ -33,7 +36,8 @@
       el('historyStats').textContent = `전체 ${s.total.toLocaleString()}건 (답변함 ${by.answered || 0} · 자료 없음 ${by.not_found || 0} · 실패 ${by.error || 0})` +
         ` · 대화 묶음 ${s.sessions}개 · 평균 ${s.average_seconds ?? '-'}초` +
         ` · 확인 안 된 수치가 있는 답 ${s.with_unverified_numbers}건 · 끊긴 답 ${s.truncated}건` +
-        ` · 좋은 답 ${s.rated_up} · 아쉬운 답 ${s.rated_down} · 고친 답 ${s.corrected}` + (s.recording ? '' : ' · 지금은 기록이 꺼져 있습니다');
+        ` · 좋은 답 ${s.rated_up} · 아쉬운 답 ${s.rated_down} · 고친 답 ${s.corrected}` +
+        ` (질문자 평가 좋음 ${s.user_rated_up ?? 0} · 아쉬움 ${s.user_rated_down ?? 0})` + (s.recording ? '' : ' · 지금은 기록이 꺼져 있습니다');
     } catch (e) { el('historyStats').textContent = `통계를 불러오지 못했습니다: ${e.message}`; }
   }
 
@@ -84,6 +88,7 @@
       box.replaceChildren(head, n('p', t.question, 'turnQuestion'), n('p', facts.join(' · '), 'hint'), answer);
       const notes = [...flags(t), ...(t.unverified || []).length ? [`근거에서 찾지 못한 수치: ${t.unverified.join(', ')}`] : []];
       if (notes.length) box.append(n('div', `확인 필요 — ${notes.join(' · ')}`, 'verifyWarn'));
+      if (t.user_note) box.append(n('p', `질문자 의견: ${t.user_note}`, 'hint'));
       box.append(window.feedbackWidget(t, saved => { Object.assign(t, saved); loadStats(); loadList(); }));
       // 평가셋: 이 질문과 답(고친 답이 있으면 그것)을 기준으로 두고, 설정을 바꾼 뒤 다시 물어 비교한다.
       const promote = n('button', t.eval_case_id ? '평가셋의 기준 답을 지금 것으로 갱신' : '평가셋에 추가', 'secondary');
