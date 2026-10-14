@@ -16,6 +16,7 @@
 
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="ask" role="tab" aria-selected="true">질의응답</button>
+    <button class="tab" data-account data-tab="mine" role="tab" aria-selected="false">내 기록</button>
     <button class="tab" data-admin data-tab="history" role="tab" aria-selected="false">대화 기록</button>
     <button class="tab" data-admin data-tab="eval" role="tab" aria-selected="false">평가</button>
     <button class="tab" data-admin data-tab="crawl" role="tab" aria-selected="false">문서 수집</button>
@@ -53,6 +54,17 @@
       <h3>근거 자료</h3>
       <ol class="sources" id="sources"></ol>
     </section>
+  </div>
+
+  <div id="tab-mine" class="tabPanel" hidden>
+    <section class="card">
+      <h2>내 기록</h2>
+      <p class="hint">내가 한 질문과 받은 답입니다. 답을 다시 보고 평가를 남기거나 바꿀 수 있습니다. 다른 사람의 기록은 보이지 않습니다.</p>
+      <div class="historyFilters"><label>검색<input id="mineSearch" maxlength="200" placeholder="질문·답변에 들어 있는 말"></label></div>
+      <div id="mineList"></div>
+      <div class="actions historyPager"><button id="minePrev" class="secondary" disabled>이전</button><span id="minePage" class="hint"></span><button id="mineNext" class="secondary" disabled>다음</button></div>
+    </section>
+    <section class="card" id="mineDetail" hidden></section>
   </div>
 
   <div id="tab-history" class="tabPanel" hidden>
@@ -262,6 +274,11 @@
       <p id="userMessage" class="hint" role="status" aria-live="polite"></p>
       <div id="userList"></div>
     </section>
+    <section class="card">
+      <div class="sectionHead"><h2>접속·변경 기록</h2><button id="refreshAudit" class="secondary">새로고침</button></div>
+      <p class="hint">로그인, 로그인 실패, 계정 만들기·변경·삭제를 최신순으로 보여 줍니다. 비밀번호는 남기지 않습니다. 보존 기간은 서버의 AUDIT_DAYS(기본 365일)입니다.</p>
+      <div id="auditList"></div>
+    </section>
   </div>
 </div>
 <script src="/static/auth.js"></script>
@@ -276,5 +293,6 @@
 <script src="/static/management.js"></script>
 <script src="/static/settings.js"></script>
 <script src="/static/users.js"></script>
+<script src="/static/mine.js"></script>
 </body>
 </html>

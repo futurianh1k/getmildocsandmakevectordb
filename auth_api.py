@@ -5,7 +5,7 @@ import asyncio
 import logging
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi import APIRouter, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 
 import accounts
@@ -40,6 +40,16 @@ class UserChange(BaseModel):
     password: str | None = Field(None, min_length=accounts.PASSWORD_MIN, max_length=accounts.PASSWORD_MAX)
 
 
+async def _audit(request: Request, action: str, target: str = "", detail: str = "", actor: str | None = None) -> None:
+    """감사 기록. 남기지 못해도 요청은 그대로 처리한다(서버 로그에는 남는다)."""
+    who = getattr(request.state, "principal", None) or {}
+    try:
+        await asyncio.to_thread(accounts.store.audit, action, who.get("username", "") if actor is None else actor, target,
+                                security.client_address(request), detail)
+    except Exception:
+        logger.exception("감사 기록 실패: %s", action)
+
+
 def _secure(request: Request) -> bool:
     return request.url.scheme == "https" or request.headers.get("x-forwarded-proto", "").lower() == "https"
 
@@ -69,6 +79,7 @@ async def login(req: LoginRequest, request: Request, response: Response):
         user = await asyncio.to_thread(accounts.store.verify, name, req.password)
         if user is None:
             logger.warning("로그인 실패: %r (%s)", name[:32], address)
+            await _audit(request, "login_failed", name[:32], actor="")
             raise HTTPException(401, LOGIN_FAILED)
         accounts.throttle.succeed(pair)
         accounts.throttle.undo(anyone)
@@ -76,6 +87,7 @@ async def login(req: LoginRequest, request: Request, response: Response):
         response.set_cookie(security.SESSION_COOKIE, token, httponly=True, samesite="strict", secure=_secure(request),
                             max_age=accounts.session_hours() * 3600)
         logger.info("로그인: %s", user["username"])
+        await _audit(request, "login", user["username"], actor=user["username"])
         return {"ok": True, **_me(user)}
     if security.configured_token():
         if not accounts.throttle.attempt(f"{address}|token"):
@@ -83,6 +95,7 @@ async def login(req: LoginRequest, request: Request, response: Response):
         if not security.token_matches(req.token):
             raise HTTPException(401, "토큰이 올바르지 않습니다.")
         accounts.throttle.succeed(f"{address}|token")
+        await _audit(request, "login", actor=security.TOKEN_ADMIN["username"])
         response.set_cookie(security.COOKIE_NAME, req.token, httponly=True, samesite="strict", secure=_secure(request),
                             max_age=86400 * 7)
         return {"ok": True, **_me(security.TOKEN_ADMIN)}
@@ -93,6 +106,9 @@ async def login(req: LoginRequest, request: Request, response: Response):
 
 @router.post("/api/auth/logout")
 async def logout(request: Request, response: Response):
+    who = request.state.principal or {}
+    if who.get("id"):
+        await _audit(request, "logout", who["username"])
     await asyncio.to_thread(accounts.store.close_session, request.cookies.get(security.SESSION_COOKIE, ""))
     response.delete_cookie(security.SESSION_COOKIE)
     response.delete_cookie(security.COOKIE_NAME)
@@ -113,6 +129,7 @@ async def change_password(req: PasswordChange, request: Request):
         raise HTTPException(400, "지금 비밀번호가 올바르지 않습니다.")
     await asyncio.to_thread(accounts.store.set_password, who["id"], req.new, request.cookies.get(security.SESSION_COOKIE, ""))
     logger.info("비밀번호 변경: %s", who["username"])
+    await _audit(request, "password_changed", who["username"])
     return {"ok": True}
 
 
@@ -121,6 +138,11 @@ async def change_password(req: PasswordChange, request: Request):
 @router.get("/api/users")
 async def list_users():
     return await asyncio.to_thread(accounts.store.users)
+
+
+@router.get("/api/users/audit")
+async def audit_log(limit: int = Query(200, ge=1, le=1000)):
+    return await asyncio.to_thread(accounts.store.audit_log, limit)
 
 
 @router.post("/api/users")
@@ -132,6 +154,7 @@ async def create_user(req: NewUser, request: Request):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     logger.info("계정 생성: %s (%s) by %s", user["username"], user["role"], request.state.principal["username"] or "-")
+    await _audit(request, "user_created", user["username"], f"역할 {user['role']}" if user["role"] == "admin" else "")
     return user
 
 
@@ -154,16 +177,21 @@ async def change_user(user_id: str, req: UserChange, request: Request):
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     logger.info("계정 변경: %s by %s", user["username"], request.state.principal["username"] or "-")
+    changes = [f"역할 {req.role}" if req.role is not None else "", ("다시 사용" if req.active else "정지") if req.active is not None else "",
+               "비밀번호 재설정" if req.password is not None else ""]
+    await _audit(request, "user_changed", user["username"], ", ".join(c for c in changes if c))
     return user
 
 
 @router.delete("/api/users/{user_id}")
 async def delete_user(user_id: str, request: Request):
     _not_self(user_id, request, "삭제")
+    target = await asyncio.to_thread(accounts.store.get, user_id)
     try:
         if not await asyncio.to_thread(accounts.store.delete, user_id):
             raise HTTPException(404, "계정이 없습니다.")
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from exc
     logger.info("계정 삭제: %s by %s", user_id, request.state.principal["username"] or "-")
+    await _audit(request, "user_deleted", target["username"] if target else user_id)
     return {"ok": True}

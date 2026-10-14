@@ -103,6 +103,9 @@
     if (me.auth_required && !me.user) { showLogin(); return; }
     document.body.dataset.role = me.user ? me.user.role : 'admin';   // 계정을 쓰지 않는 설치는 모두 관리자다
     document.body.dataset.authMode = me.mode;
+    // 주소(?tab=history 등)로 관리자 탭을 연 일반 유저는 질의응답 탭으로 돌린다.
+    const active = document.querySelector('.tab.active');
+    if (me.user && me.user.role !== 'admin' && active && active.hasAttribute('data-admin')) document.querySelector('[data-tab="ask"]').click();
     if (me.user) accountBar(me.user);
   })();
 })();

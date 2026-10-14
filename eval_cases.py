@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Callable
 
 import chat_history
+import sqlite_init
 
 logger = logging.getLogger(__name__)
 SOURCE_RECALL_MIN = 0.5   # 기준 근거의 쪽이 이 비율보다 적게 다시 잡히면 사람이 볼 항목으로 표시한다
@@ -106,17 +107,10 @@ def summarise(results: list[dict]) -> dict:
 class EvalStore:
     def __init__(self, path: Path | None = None):
         self.path = path or chat_history.ROOT / "data/chat-history.db"
-        self._ready = False
+        self._db = sqlite_init.Initialiser(self.path, lambda connection: connection.executescript(SCHEMA))
 
     def _connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        if not self._ready:
-            connection.executescript(SCHEMA)
-            connection.commit()
-            self._ready = True
-        return connection
+        return self._db.connect()
 
     # ---- 평가 항목 ------------------------------------------------------
 

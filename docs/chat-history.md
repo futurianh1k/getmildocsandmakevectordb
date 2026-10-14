@@ -67,7 +67,8 @@
 | 요청 | 내용 |
 |---|---|
 | `GET /api/history?limit=&offset=&q=&status=&rating=` | 최신순 목록(요약). `q`는 질문과 답변 글에서 찾는다. `rating`은 `up`·`down`·`unrated` |
-| `PUT /api/history/{id}/feedback` | 평가 저장: `{"rating": "up"\|"down"\|null, "note": "", "corrected_answer": ""}` |
+| `PUT /api/history/{id}/feedback` | 평가 저장: `{"rating": "up"\|"down"\|null, "note": "", "corrected_answer": ""}`. 관리자는 검수 칸에, 일반 유저는 자기 기록의 질문자 평가 칸에 쓴다 |
+| `GET /api/my/history` · `GET /api/my/history/{id}` | 내 기록: 로그인한 계정의 질문만. 관리자 검수와 실행 정보는 빠진다([accounts.md](accounts.md)) |
 | `GET /api/history/{id}` | 기록 한 건 전체 |
 | `DELETE /api/history/{id}` | 기록 한 건 삭제 |
 | `GET /api/history/stats` | 건수, 결과별·모델별·날짜별 분포, 평균 시간, 경고가 붙은 답의 수 |

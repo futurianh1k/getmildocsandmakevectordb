@@ -17,7 +17,25 @@
     return b;
   };
 
+  const ACTIONS = {login: '로그인', login_failed: '로그인 실패', logout: '로그아웃', password_changed: '비밀번호 변경',
+                   user_created: '계정 만들기', user_changed: '계정 변경', user_deleted: '계정 삭제'};
+
+  async function loadAudit() {
+    let log;
+    try { log = await api('/api/users/audit?limit=200'); }
+    catch (e) { el('auditList').replaceChildren(n('p', `기록을 불러오지 못했습니다: ${e.message}`, 'hint error')); return; }
+    el('auditList').replaceChildren(...(log.length ? log.map(e => {
+      const row = n('div', null, 'auditRow' + (e.action === 'login_failed' ? ' failed' : ''));
+      const who = e.actor && e.actor !== e.target ? `${e.actor} → ${e.target || '-'}` : (e.target || e.actor || '-');
+      row.append(n('span', time(e.at), 'hint'), n('span', null));
+      row.lastChild.append(n('b', ACTIONS[e.action] || e.action), document.createTextNode(` · ${who}`),
+                           n('span', [e.detail, e.address && `주소 ${e.address}`].filter(Boolean).map(x => ` · ${x}`).join(''), 'hint'));
+      return row;
+    }) : [n('p', '아직 기록이 없습니다.', 'hint')]));
+  }
+
   async function load() {
+    loadAudit();
     let users;
     try { users = await api('/api/users'); } catch (e) { say(`불러오지 못했습니다: ${e.message}`, true); return; }
     const me = (window.currentUser || {}).username;
@@ -60,5 +78,6 @@
     } catch (e) { say(e.message, true); }
   };
   document.querySelector('[data-tab="users"]').addEventListener('click', load);
+  el('refreshAudit').onclick = loadAudit;
   if (!el('tab-users').hidden) load();
 })();

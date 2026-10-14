@@ -66,6 +66,34 @@ async def save_feedback(turn_id: str, req: Feedback, request: Request):
     return await get_history(turn_id)
 
 
+# ---- 내 기록(일반 유저도 쓴다: security.USER_API_PATHS) --------------------------
+# 자기 질문과 답, 근거, 자기 평가만 준다. 관리자의 검수·고친 답과 실행 정보(모델·DB 경로)는 주지 않는다.
+MY_SUMMARY = ("id", "created_at", "question", "status", "user_rating")
+MY_DETAIL = ("id", "created_at", "question", "answer", "status", "style", "year", "sources", "cited", "user_rating", "user_note")
+
+
+def _account_id(request: Request) -> str:
+    who = getattr(request.state, "principal", None) or {}
+    if not who.get("id"):
+        raise HTTPException(400, "계정으로 로그인했을 때만 볼 수 있습니다.")
+    return who["id"]
+
+
+@router.get("/api/my/history")
+async def my_history(request: Request, limit: int = Query(50, ge=1, le=200), offset: int = Query(0, ge=0), q: str = Query("", max_length=200)):
+    found = await asyncio.to_thread(chat_history.store.list, limit, offset, q, "", "", _account_id(request))
+    return {"total": found["total"], "items": [{k: t[k] for k in MY_SUMMARY} for t in found["items"]]}
+
+
+@router.get("/api/my/history/{turn_id}")
+async def my_turn(turn_id: str, request: Request):
+    user_id = _account_id(request)
+    turn = await asyncio.to_thread(chat_history.store.get, turn_id)
+    if turn is None or turn["user_id"] != user_id:
+        raise HTTPException(404, "기록이 없습니다.")
+    return {k: turn.get(k) for k in MY_DETAIL}
+
+
 @router.delete("/api/history/{turn_id}")
 async def delete_history(turn_id: str):
     if not await asyncio.to_thread(chat_history.store.delete, turn_id):

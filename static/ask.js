@@ -23,7 +23,7 @@
   });
 
   const initialTab = new URLSearchParams(location.search).get('tab');
-  if (['ask', 'history', 'eval', 'crawl', 'models', 'ocr', 'vector', 'admin', 'users'].includes(initialTab)) {
+  if (['ask', 'mine', 'history', 'eval', 'crawl', 'models', 'ocr', 'vector', 'admin', 'users'].includes(initialTab)) {
     document.querySelector(`[data-tab="${initialTab}"]`).click();
   }
 

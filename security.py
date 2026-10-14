@@ -16,8 +16,8 @@ COOKIE_NAME = "api_token"
 SESSION_COOKIE = "session"
 PUBLIC_API_PATHS = frozenset({"/api/auth/login", "/api/auth/me"})
 # 일반 유저에게 허용하는 API. 여기에 없는 /api/* 는 모두 관리자 전용이다(새 API 도 기본은 관리자 전용).
-USER_API_PATHS = frozenset({"/api/ask", "/api/ask/stream", "/api/rag/status", "/api/auth/logout", "/api/auth/password"})
-USER_API_PATTERNS = (re.compile(r"^/api/figures/[^/]+$"), re.compile(r"^/api/history/[^/]+/feedback$"))
+USER_API_PATHS = frozenset({"/api/ask", "/api/ask/stream", "/api/rag/status", "/api/auth/logout", "/api/auth/password", "/api/my/history"})
+USER_API_PATTERNS = (re.compile(r"^/api/figures/[^/]+$"), re.compile(r"^/api/history/[^/]+/feedback$"), re.compile(r"^/api/my/history/[^/]+$"))
 OPEN_ADMIN = {"id": "", "username": "", "role": "admin"}          # 계정도 토큰도 없는 설치(로컬 단독 사용)
 # 프록시·터널이 붙이는 머리글. 이것이 있으면 이 기기에서 직접 연 요청이 아니다.
 FORWARDED_HEADERS = ("cf-connecting-ip", "cf-ray", "x-forwarded-for", "x-forwarded-host", "x-real-ip", "forwarded")

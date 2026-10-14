@@ -60,12 +60,18 @@ button.link{background:none;color:#1f5eff;padding:0;font-weight:600;font-size:12
 .historyPager{align-items:center;margin-top:12px}.turnQuestion{font-size:17px;font-weight:700;margin:0 0 6px}.turnSources{margin-top:8px}
 /* 답변 평가와 평가 탭 */
 .feedback{margin-top:16px;padding:12px 14px;border:1px solid #e5e7eb;border-radius:10px;background:#fbfcfd}.feedback .actions{align-items:center;flex-wrap:wrap}.feedbackAsk{font-size:13px;font-weight:600;color:#344054}
+/* label{display:flex} 가 hidden 속성을 이기지 못하게 한다(일반 유저에게 고친 답 칸을 숨긴다) */
+.feedback [hidden]{display:none!important}
 .feedback button.chosen{background:#1f5eff;color:white;border-color:#1f5eff}.feedbackMore{display:grid;gap:10px;margin-top:12px}.feedbackMore textarea,.feedbackMore input{width:100%}
 .evalResult{border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;margin:8px 0;background:#fbfcfd}.evalResult summary{cursor:pointer}.evalResult summary b{margin-left:8px;font-size:14px}.evalResult summary .hint{margin:6px 0 0}
 .evalResult[open]{background:white}.evalResult .ocrComparison{margin-top:14px}.jobRow.open{border-color:#b9cbff;background:#f7f9ff}
 /* 로그인과 역할: 역할을 확인하기 전과 일반 유저에게는 관리자 화면을 보이지 않는다(권한 판정은 서버가 한다) */
 body:not([data-role="admin"]) [data-admin]{display:none!important}
-body[data-role="user"] .tabPanel:not(#tab-ask){display:none!important}body[data-role="user"] #tab-ask{display:block!important}
+body[data-role="user"] .tabPanel:not(#tab-ask):not(#tab-mine){display:none!important}
+/* 내 기록은 계정으로 로그인했을 때만 있다(계정 없는 설치·접속 토큰에는 '나'가 없다) */
+body:not([data-auth-mode="accounts"]) [data-account]{display:none!important}
+.auditRow{display:grid;grid-template-columns:minmax(0,175px) 1fr;gap:4px 12px;padding:8px 0;border-bottom:1px solid #eef0f3;font-size:13px}.auditRow .hint{margin:0}
+.auditRow.failed b{color:#b42318}
 .loginOverlay{position:fixed;inset:0;z-index:50;display:grid;place-items:center;background:#f4f6f8;padding:16px}
 .loginBox{width:min(380px,100%);background:white;border:1px solid #e5e7eb;border-radius:14px;padding:26px;box-shadow:0 10px 30px rgba(16,24,40,.08)}
 .loginBox h2{margin:0 0 16px}.loginBox label{display:block;margin:0 0 12px}.loginBox input{width:100%}.loginBox button[type=submit]{margin-top:6px}

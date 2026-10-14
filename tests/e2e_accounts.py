@@ -97,7 +97,7 @@ def main():
             page.fill("#loginOverlay [name=password]", ADMIN_PASSWORD)
             page.click("#loginOverlay button[type=submit]")
             page.wait_for_selector(".accountBar")
-            assert "admin · 관리자" in page.inner_text(".accountBar") and page.locator(".tab:visible").count() == 9
+            assert "admin · 관리자" in page.inner_text(".accountBar") and page.locator(".tab:visible").count() == 10
 
             # 3. 관리자가 일반 유저를 만든다.
             page.click('[data-tab="users"]')
@@ -115,18 +115,39 @@ def main():
             login(user, "soldier1", USER_PASSWORD)
             user.wait_for_selector(".accountBar")
             assert "soldier1 · 일반" in user.inner_text(".accountBar")
-            assert [t.inner_text() for t in user.locator(".tab:visible").all()] == ["질의응답"]
+            assert [t.inner_text() for t in user.locator(".tab:visible").all()] == ["질의응답", "내 기록"]
             assert user.is_visible("#tab-ask") and not user.is_visible("#tab-history") and not user.is_visible("#hardwareStrip")
             user.fill("#question", "북한 특수작전군 병력 규모는?")
             user.click("#askBtn")
             user.wait_for_selector("#answerFeedback .feedback")
             user.click("#answerFeedback button:has-text('좋은 답')")
             user.wait_for_function("document.querySelector('#answerFeedback .hint').textContent.includes('저장했습니다')")
+            assert not user.is_visible("#answerFeedback textarea")          # 고친 답 칸은 관리자에게만 있다
             assert user.evaluate("fetch('/api/history').then(r => r.status)") == 403
             assert user.evaluate("fetch('/api/users').then(r => r.status)") == 403
             shot(user, "3-user")
             turn = chat_history.store.list()["items"][0]
             assert (turn["username"], turn["rating"], turn["user_rating"]) == ("soldier1", None, 1)   # 질문자 평가는 관리자 검수와 따로 남는다
+
+            # 4-1. 유저는 내 기록에서 자기 질문을 다시 열고 평가를 바꾼다.
+            user.click('[data-tab="mine"]')
+            user.wait_for_selector("#mineList .turnRow")
+            assert "북한 특수작전군" in user.inner_text("#mineList") and "좋은 답으로 평가함" in user.inner_text("#mineList")
+            user.click("#mineList .turnRow")
+            user.wait_for_selector("#mineDetail .feedback")
+            assert not user.is_visible("#mineDetail textarea")              # 고친 답 칸은 관리자에게만 있다
+            user.click("#mineDetail button:has-text('아쉬운 답')")
+            user.wait_for_function("document.querySelector('#mineDetail .feedback .hint').textContent.includes('저장했습니다')")
+            assert chat_history.store.get(turn["id"])["user_rating"] == -1
+            shot(user, "3-mine")
+
+            # 4-2. 관리자는 회원 관리 탭에서 로그인 실패와 계정 변경 기록을 본다.
+            page.click('[data-tab="users"]')
+            page.wait_for_selector("#auditList .auditRow")
+            audit = page.inner_text("#auditList")
+            assert "로그인 실패" in audit and "계정 만들기" in audit and "admin → soldier1" in audit
+            page.locator("#auditList").scroll_into_view_if_needed()
+            shot(page, "4-audit")
 
             # 5. 관리자는 누가 물었는지 대화 기록에서 본다. 유저를 정지하면 그 화면은 바로 로그인으로 돌아간다.
             page.click('[data-tab="history"]')
@@ -135,6 +156,7 @@ def main():
             page.click('[data-tab="users"]')
             page.locator("#userList .jobRow", has_text="soldier1").get_by_role("button", name="정지").click()
             page.wait_for_function("document.getElementById('userList').textContent.includes('soldier1 · 일반 · 정지')")
+            user.click('[data-tab="ask"]')
             user.fill("#question", "다시 질문")
             user.click("#askBtn")
             user.wait_for_selector("#loginOverlay")

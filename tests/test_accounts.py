@@ -436,3 +436,109 @@ def test_cli_refuses_a_first_account_that_is_not_an_admin(isolated_accounts, mon
     accounts.main(["add", "admin", "--admin"])
     accounts.main(["add", "user1"])
     assert isolated_accounts.by_name("user1")["role"] == "user"
+
+
+# ---- 내 질문 기록 ---------------------------------------------------------
+
+def test_users_see_only_their_own_questions_without_admin_details(site, isolated_accounts):
+    user, other, admin = site("user1"), None, site("admin")
+    isolated_accounts.create("user2", PASSWORD)
+    other = site("user2")
+    mine = [user.post("/api/ask", json={"question": q}).json()["history_id"] for q in ("병력 규모는?", "예산 추이는?")]
+    theirs = other.post("/api/ask", json={"question": "남의 질문"}).json()["history_id"]
+    admin.put(f"/api/history/{mine[0]}/feedback", json={"rating": "down", "note": "관리자 메모", "corrected_answer": "고친 답"})
+    user.put(f"/api/history/{mine[0]}/feedback", json={"rating": "up", "note": "좋아요"})
+    listing = user.get("/api/my/history").json()
+    assert listing["total"] == 2 and [t["id"] for t in listing["items"]] == mine[::-1]
+    assert set(listing["items"][0]) == {"id", "created_at", "question", "status", "user_rating"}
+    assert [t["id"] for t in user.get("/api/my/history?q=예산").json()["items"]] == [mine[1]]
+    detail = user.get(f"/api/my/history/{mine[0]}").json()
+    assert (detail["answer"], detail["user_rating"], detail["user_note"]) == ("답", 1, "좋아요")
+    assert not {"rating", "feedback_note", "corrected_answer", "runtime", "username", "user_id"} & set(detail)
+    assert user.get(f"/api/my/history/{theirs}").status_code == 404
+    assert user.get("/api/history").status_code == 403
+
+
+def test_my_history_needs_an_account_login(site, monkeypatch):
+    monkeypatch.setenv("APP_API_TOKEN", "t" * 32)
+    script = TestClient(app_mod.app, headers={"Authorization": "Bearer " + "t" * 32})
+    assert script.get("/api/my/history").status_code == 400
+
+
+# ---- 감사 기록 ------------------------------------------------------------
+
+def test_logins_and_account_changes_are_audited_for_admins(site, isolated_accounts):
+    client = site()
+    client.post("/api/auth/login", json={"username": "user1", "password": "wrong password"}, headers={"CF-Connecting-IP": "203.0.113.9"})
+    admin = site("admin")
+    new = admin.post("/api/users", json={"username": "user2", "password": PASSWORD}).json()
+    admin.patch(f"/api/users/{new['id']}", json={"role": "admin"})
+    admin.patch(f"/api/users/{new['id']}", json={"active": False})
+    admin.patch(f"/api/users/{new['id']}", json={"password": PASSWORD + "!"})
+    admin.delete(f"/api/users/{new['id']}")
+    user = site("user1")
+    user.post("/api/auth/password", json={"current": PASSWORD, "new": PASSWORD + "?"})
+    user.post("/api/auth/logout")
+    log = admin.get("/api/users/audit").json()
+    seen = [(e["action"], e["actor"], e["target"]) for e in reversed(log)]
+    assert seen == [("login_failed", "", "user1"), ("login", "admin", "admin"), ("user_created", "admin", "user2"),
+                    ("user_changed", "admin", "user2"), ("user_changed", "admin", "user2"), ("user_changed", "admin", "user2"),
+                    ("user_deleted", "admin", "user2"), ("login", "user1", "user1"), ("password_changed", "user1", "user1"),
+                    ("logout", "user1", "user1")]
+    assert log[-1]["address"] == "203.0.113.9" and [e["detail"] for e in log if e["action"] == "user_changed"] == [
+        "비밀번호 재설정", "정지", "역할 admin"]
+    assert PASSWORD not in json.dumps(log)
+    assert user.get("/api/users/audit").status_code in (401, 403)
+
+
+def test_cli_changes_are_audited_and_old_entries_are_pruned(isolated_accounts, monkeypatch):
+    from datetime import timedelta
+    monkeypatch.setattr(accounts.getpass, "getpass", lambda prompt="": PASSWORD)
+    accounts.main(["add", "admin", "--admin"])
+    assert [(e["action"], e["actor"], e["target"]) for e in isolated_accounts.audit_log()] == [("user_created", "cli", "admin")]
+    later = accounts._now() + timedelta(days=accounts.audit_days() + 1)
+    monkeypatch.setattr(accounts, "_now", lambda: later)
+    isolated_accounts.audit("login", actor="admin", target="admin")
+    assert [e["action"] for e in isolated_accounts.audit_log()] == ["login"]
+
+
+
+@pytest.mark.parametrize("make", [lambda path: AccountStore(path), lambda path: __import__("chat_history").ChatHistoryStore(path)])
+def test_a_new_store_waits_for_another_connections_lock_while_initialising(tmp_path, make):
+    """첫 화면은 API 를 여러 개 동시에 부른다. WAL 전환은 다른 연결이 잠금을 쥐고 있으면 기다리지 않고 바로
+    'database is locked' 로 실패하므로, 초기화는 한 스레드만 하고 잠금이 풀릴 때까지 다시 시도해야 한다."""
+    import threading
+    path = tmp_path / "fresh.db"
+    locked, release = threading.Event(), threading.Event()
+
+    def hold_write_lock():
+        holder = sqlite3.connect(path, isolation_level=None)
+        holder.execute("BEGIN IMMEDIATE")
+        holder.execute("CREATE TABLE other (x)")
+        locked.set()
+        release.wait(5)
+        holder.execute("COMMIT")
+        holder.close()
+
+    thread = threading.Thread(target=hold_write_lock)
+    thread.start()
+    locked.wait(5)
+    threading.Timer(0.3, release.set).start()
+    store = make(path)
+    store._connect().close()        # 잠금이 풀린 뒤 초기화를 마친다
+    thread.join()
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+
+
+def test_many_first_requests_initialise_a_store_once(tmp_path, monkeypatch):
+    import threading
+    import sqlite_init
+    runs = []
+    original = sqlite_init.enable_wal
+    monkeypatch.setattr(sqlite_init, "enable_wal", lambda connection, **kw: runs.append(1) or original(connection, **kw))
+    store, barrier = AccountStore(tmp_path / "u.db"), threading.Barrier(16)
+    threads = [threading.Thread(target=lambda: (barrier.wait(), store.has_users())) for _ in range(16)]
+    for t in threads: t.start()
+    for t in threads: t.join()
+    assert runs == [1]

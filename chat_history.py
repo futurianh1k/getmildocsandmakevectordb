@@ -17,6 +17,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterator
 
+import sqlite_init
+
 ROOT = Path(__file__).resolve().parent
 SCHEMA_VERSION = 5
 RATINGS = {"up": 1, "down": -1}
@@ -94,23 +96,19 @@ def _like(text: str) -> str:
 class ChatHistoryStore:
     def __init__(self, path: Path | None = None):
         self.path = path or ROOT / "data/chat-history.db"
-        self._ready = False
+        self._db = sqlite_init.Initialiser(self.path, self._prepare)
+
+    def _prepare(self, connection: sqlite3.Connection) -> None:
+        connection.executescript(SCHEMA_V1)
+        version = max(1, connection.execute("PRAGMA user_version").fetchone()[0])
+        for target in range(version + 1, SCHEMA_VERSION + 1):
+            for statement in MIGRATIONS[target]:
+                connection.execute(statement)
+        connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
 
     def _connect(self) -> sqlite3.Connection:
-        self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        if not self._ready:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.executescript(SCHEMA_V1)
-            version = max(1, connection.execute("PRAGMA user_version").fetchone()[0])
-            for target in range(version + 1, SCHEMA_VERSION + 1):
-                for statement in MIGRATIONS[target]:
-                    connection.execute(statement)
-            connection.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
-            connection.commit()
-            self._ready = True
-        return connection
+        # 처음 한 번만, 한 스레드만 준비한다(동시에 준비하면 스키마 이전이 두 번 돌거나 WAL 전환이 잠금에 걸린다).
+        return self._db.connect()
 
     def record(self, request: dict, result: dict | None, runtime: dict, error: str = "") -> str:
         """질문 한 건을 남기고 id 를 돌려준다. result 가 None 이면 실패한 질문이다. 기록을 껐으면 빈 문자열."""
@@ -161,9 +159,12 @@ class ChatHistoryStore:
             row = db.execute("SELECT * FROM turns WHERE id = ?", (turn_id,)).fetchone()
         return self._full(row) if row else None
 
-    def list(self, limit: int = 50, offset: int = 0, query: str = "", status: str = "", rating: str = "") -> dict:
+    def list(self, limit: int = 50, offset: int = 0, query: str = "", status: str = "", rating: str = "", user_id: str = "") -> dict:
         """최신순 목록(요약). query 는 질문과 답변 글에서 찾는다. rating: up / down / unrated(관리자 검수가 우선)."""
         where, values = [], []
+        if user_id:   # 한 계정의 질문만(내 기록)
+            where.append("user_id = ?")
+            values.append(user_id)
         if query.strip():
             where.append("(question LIKE ? ESCAPE '\\' OR answer LIKE ? ESCAPE '\\')")
             values += [_like(query.strip())] * 2

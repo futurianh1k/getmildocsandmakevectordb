@@ -3,6 +3,7 @@
 - 비밀번호는 scrypt 해시(계정마다 다른 소금)로만 저장한다.
 - 세션 토큰은 쿠키에만 있고, 서버에는 그 SHA-256 만 둔다. 정지·비밀번호 변경·로그아웃하면 세션이 끝난다.
 - 마지막 남은 활성 관리자는 지우거나 강등·정지할 수 없다.
+- 로그인·로그인 실패·계정 변경은 감사 기록(audit 표)에 남는다. 비밀번호는 남기지 않는다. AUDIT_DAYS(기본 365일)가 지나면 지운다.
 
 첫 관리자는 명령줄에서 만든다(비밀번호는 화면에 찍히지 않게 입력받는다):
     python accounts.py add <이름> --admin
@@ -25,6 +26,8 @@ from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable
+
+import sqlite_init
 
 ROOT = Path(__file__).resolve().parent
 ROLES = ("admin", "user")
@@ -50,12 +53,26 @@ CREATE TABLE IF NOT EXISTS sessions (
     created_at TEXT NOT NULL,
     expires_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS audit (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    at TEXT NOT NULL,
+    action TEXT NOT NULL,
+    actor TEXT NOT NULL DEFAULT '',
+    target TEXT NOT NULL DEFAULT '',
+    address TEXT NOT NULL DEFAULT '',
+    detail TEXT NOT NULL DEFAULT ''
+);
 """
+# 감사 기록의 action: login, login_failed, logout, password_changed, user_created, user_changed, user_deleted
 PUBLIC_COLUMNS = "id, username, role, active, created_at, last_login_at"
 
 
 def session_hours() -> int:
     return max(1, int(os.getenv("SESSION_HOURS", "12")))
+
+
+def audit_days() -> int:
+    return max(1, int(os.getenv("AUDIT_DAYS", "365")))
 
 
 def _now() -> datetime:
@@ -109,22 +126,16 @@ def _token_hash(token: str) -> str:
 class AccountStore:
     def __init__(self, path: Path | None = None):
         self.path = path or ROOT / "data/users.db"
-        self._ready = False
+        self._db = sqlite_init.Initialiser(self.path, self._prepare)
         # '있다'만 기억한다. '없다'를 기억하면 서버가 도는 동안 명령줄로 만든 첫 계정을 모른 채 계속 열려 있게 된다.
         self._has_users = False
 
+    def _prepare(self, connection: sqlite3.Connection) -> None:
+        connection.executescript(SCHEMA)
+        os.chmod(self.path, 0o600)
+
     def _connect(self) -> sqlite3.Connection:
-        if not self._ready:
-            self.path.parent.mkdir(parents=True, exist_ok=True)
-        connection = sqlite3.connect(self.path, timeout=10)
-        connection.row_factory = sqlite3.Row
-        if not self._ready:
-            connection.execute("PRAGMA journal_mode=WAL")
-            connection.executescript(SCHEMA)
-            connection.commit()
-            os.chmod(self.path, 0o600)
-            self._ready = True
-        return connection
+        return self._db.connect()
 
     @staticmethod
     def _user(row: sqlite3.Row | None) -> dict | None:
@@ -215,6 +226,22 @@ class AccountStore:
                              (normalize_username(username),)).fetchone()
         matches = password_matches(password, row["password_hash"] if row else _DUMMY_HASH)
         return self.get(row["id"]) if row and matches and row["active"] else None
+
+    # ---- 감사 기록 -------------------------------------------------------
+
+    def audit(self, action: str, actor: str = "", target: str = "", address: str = "", detail: str = "") -> None:
+        """한 건을 남기고 보존 기간이 지난 기록을 지운다. actor 는 한 사람(계정 이름, cli, api-token), target 은 대상 계정 이름."""
+        now = _now()
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT INTO audit (at, action, actor, target, address, detail) VALUES (?, ?, ?, ?, ?, ?)",
+                       (_stamp(now), action, actor[:64], target[:64], address[:64], detail[:200]))
+            db.execute("DELETE FROM audit WHERE at < ?", (_stamp(now - timedelta(days=audit_days())),))
+
+    def audit_log(self, limit: int = 200) -> list[dict]:
+        """최신순."""
+        with closing(self._connect()) as db:
+            rows = db.execute("SELECT at, action, actor, target, address, detail FROM audit ORDER BY id DESC LIMIT ?", (limit,))
+            return [dict(r) for r in rows]
 
     # ---- 세션 -----------------------------------------------------------
 
@@ -320,6 +347,7 @@ def main(argv: list[str] | None = None) -> None:
             if not args.admin and not store.has_users():
                 raise ValueError("첫 계정은 관리자여야 합니다(--admin). 관리자가 없으면 웹에서 회원을 관리할 수 없습니다.")
             user = store.create(args.username, _ask_password(), "admin" if args.admin else "user")
+            store.audit("user_created", actor="cli", target=user["username"])
             print(f"계정을 만들었습니다: {user['username']} ({'관리자' if user['role'] == 'admin' else '일반'})")
             return
         user = store.by_name(args.username)
@@ -327,9 +355,11 @@ def main(argv: list[str] | None = None) -> None:
             raise ValueError("그런 계정이 없습니다.")
         if args.command == "passwd":
             store.set_password(user["id"], _ask_password())
+            store.audit("user_changed", actor="cli", target=user["username"], detail="비밀번호 재설정")
             print("비밀번호를 바꿨습니다. 그 계정의 로그인은 모두 끝났습니다.")
         else:
             store.update(user["id"], active=args.command == "enable")
+            store.audit("user_changed", actor="cli", target=user["username"], detail="다시 사용" if args.command == "enable" else "정지")
             print("계정을 다시 사용합니다." if args.command == "enable" else "계정을 정지했습니다.")
     except ValueError as exc:
         raise SystemExit(str(exc)) from exc
