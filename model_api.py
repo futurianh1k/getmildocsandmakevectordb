@@ -322,8 +322,8 @@ async def job_report(job_id: str):
                     media_type="application/json", headers={"Content-Disposition": f'attachment; filename="job-{job_id}.json"'})
 
 
-@router.on_event("startup")
 async def restore_model_jobs():
+    """서버 시작 때(app.lifespan) 부른다."""
     import asyncio
     # A terminated worker is not silently presented as still running after a restart.
     for path in (ROOT / "data/model-jobs").glob("*.json"):

@@ -154,14 +154,34 @@ def test_llm_test_endpoint_keeps_key_for_default_endpoint(monkeypatch):
 def test_figure_route_uses_separate_asset_directory(tmp_path, monkeypatch):
     from fastapi.testclient import TestClient
     import app as app_mod
+    import ask_api
     fid = "abcdef1234567890abcd"
     assets = tmp_path / "cached-images"
     assets.mkdir()
     (assets / f"{fid}.png").write_bytes(b"image-fixture")
-    monkeypatch.setattr(app_mod, "RAG_DATASET_DIR", tmp_path / "new-chunks")
-    monkeypatch.setattr(app_mod, "RAG_FIGURES_DIR", assets)
+    monkeypatch.setattr(ask_api, "RAG_DATASET_DIR", tmp_path / "new-chunks")
+    monkeypatch.setattr(ask_api, "RAG_FIGURES_DIR", assets)
     client = TestClient(app_mod.app)
     response = client.get(f"/api/figures/{fid}")
     assert response.status_code == 200
     assert response.content == b"image-fixture"
     assert client.get("/api/figures/invalid-id").status_code == 400
+
+
+def test_server_start_restores_jobs_and_warms_the_index_and_stop_closes_it(monkeypatch):
+    """시작·종료 처리는 app.lifespan 하나에 모여 있다(라우터의 on_event 는 lifespan 이 있으면 무시된다)."""
+    from fastapi.testclient import TestClient
+    import app as app_mod
+    import ask_api
+    import model_api
+    calls = []
+
+    async def restore(name):
+        calls.append(name)
+    monkeypatch.setattr(app_mod, "restore_finished_crawls", lambda: restore("crawls"))
+    monkeypatch.setattr(model_api, "restore_model_jobs", lambda: restore("model jobs"))
+    monkeypatch.setattr(ask_api, "warm", lambda: calls.append("warm"))
+    monkeypatch.setattr(ask_api, "close", lambda: calls.append("close"))
+    with TestClient(app_mod.app):
+        assert calls == ["crawls", "model jobs", "warm"]
+    assert calls[-1] == "close"

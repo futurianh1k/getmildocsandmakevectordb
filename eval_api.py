@@ -47,8 +47,8 @@ async def delete_case(case_id: str):
 
 def _answer(case: dict) -> tuple[dict, dict]:
     """질의응답 탭과 같은 경로로 답한다(지금 고른 모델·벡터DB·관리자 설정). 대화 기록에는 남기지 않는다."""
-    import app
-    engine, runtime = app._ask_runtime(case["style"])
+    import ask_api
+    engine, runtime = ask_api._ask_runtime(case["style"])
     return engine.answer(case["question"], runtime["k"], case["year"], True, runtime, case["style"]), runtime
 
 

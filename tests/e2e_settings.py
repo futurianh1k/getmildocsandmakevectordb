@@ -80,8 +80,9 @@ def main():
         rag_settings.store = settings_store
         engine = Engine()
         # 로컬 14B 모델(문맥 8,192토큰)을 쓰는 장비처럼 보이게 한다.
-        application._answer_models = lambda: {"local": True, "context_tokens": 8192, "chat_model": "qwen3:14b"}
-        application._ask_runtime = lambda style: (engine, {"rerank": False, **rag_settings.runtime_values(settings_store.load(), style, local=True)})
+        import ask_api
+        ask_api._answer_models = lambda: {"local": True, "context_tokens": 8192, "chat_model": "qwen3:14b"}
+        ask_api._ask_runtime = lambda style: (engine, {"rerank": False, **rag_settings.runtime_values(settings_store.load(), style, local=True)})
 
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))

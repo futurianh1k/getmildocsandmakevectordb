@@ -9,6 +9,7 @@ from pydantic import ValidationError
 
 import ai_transport
 import app as app_mod
+import ask_api
 import rag_settings
 from performance import UsageMetrics
 from rag_settings import RagSettings, RagSettingsStore
@@ -193,7 +194,7 @@ def test_model_stream_reports_the_length_stop(monkeypatch, provider, lines):
 def client(monkeypatch, tmp_path):
     monkeypatch.delenv("APP_API_TOKEN", raising=False)
     monkeypatch.setattr(rag_settings, "store", RagSettingsStore(tmp_path / "rag-settings.json"))
-    monkeypatch.setattr(app_mod, "_answer_models", lambda: {"local": True, "context_tokens": 8192, "chat_model": "qwen3:14b"})
+    monkeypatch.setattr(ask_api, "_answer_models", lambda: {"local": True, "context_tokens": 8192, "chat_model": "qwen3:14b"})
     return TestClient(app_mod.app)
 
 
@@ -233,7 +234,7 @@ def test_ask_uses_saved_k_unless_the_request_names_one(client, monkeypatch):
     rag_settings.store.save(RagSettings(report_k=10, brief_k=3, report_max_tokens=4000))
     eng = StubEngine()
     route = {"provider": "ollama", "model": "qwen3:14b", "endpoint": "http://x/v1", "api_key": ""}
-    monkeypatch.setattr(app_mod, "_ask_runtime", lambda style: (eng, {
+    monkeypatch.setattr(ask_api, "_ask_runtime", lambda style: (eng, {
         "chat": route, "vision": route, "rerank": False,
         **rag_settings.runtime_values(rag_settings.store.load(), style, local=True)}))
     client.post("/api/ask", json={"question": "병력 규모는?"})

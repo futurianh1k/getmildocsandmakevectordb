@@ -5,23 +5,19 @@ import csv
 import json
 import logging
 import os
-import re
 import shutil
-import threading
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any
 
-from fastapi import FastAPI, HTTPException, Request
-from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
+from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, HTMLResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
 
-import bm25_store
-import chat_history
 import manifest
-import rag_settings
 import security
 from crawl_policy import build_policy
 from crawler import run_crawl
@@ -35,9 +31,22 @@ DEFAULT_RUN_ROOT.mkdir(parents=True, exist_ok=True)
 csv.field_size_limit(2**31 - 1)
 
 logger = logging.getLogger(__name__)
+
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    """시작: 지난 수집·모델 작업 기록을 되살리고 검색 색인을 미리 올린다. 종료: 색인을 닫는다."""
+    from model_api import restore_model_jobs
+    await restore_finished_crawls()
+    await restore_model_jobs()
+    ask_api.warm()
+    yield
+    ask_api.close()
+
+
 # API 문서도 /api 아래에 두어 로그인·역할 판정을 거치게 한다(관리자 전용).
 app = FastAPI(title="MND Policy Archive Builder", version="1.0.0", docs_url="/api/docs", redoc_url=None,
-              openapi_url="/api/openapi.json")
+              openapi_url="/api/openapi.json", lifespan=lifespan)
 app.middleware("http")(security.auth_middleware)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 from model_api import router as model_router
@@ -48,6 +57,8 @@ from eval_api import router as eval_router
 app.include_router(eval_router)
 from auth_api import router as auth_router
 app.include_router(auth_router)
+import ask_api
+app.include_router(ask_api.router)
 
 
 class StartRequest(BaseModel):
@@ -137,7 +148,6 @@ def persist_crawl(job):
     write_json(BASE_DIR / "data/crawl-jobs" / f"{job.job_id}.json", {"job_dir": str(job.job_dir)})
 
 
-@app.on_event("startup")
 async def restore_finished_crawls():
     # 완료 작업은 서버 재시작 뒤에도 웹 결과와 다운로드 링크를 복구한다.
     from dataclasses import fields
@@ -387,262 +397,6 @@ async def llm_test(req: LLMTestRequest):
 # ---------------------------------------------------------------------------
 # RAG 질의응답
 # ---------------------------------------------------------------------------
-
-RAG_DB_DIR = Path(os.getenv("RAG_DB_DIR") or str(BASE_DIR / "vectordb"))
-RAG_DATASET_DIR = Path(os.getenv("RAG_DATASET_DIR") or str(BASE_DIR / "dataset"))
-RAG_FIGURES_DIR = Path(os.getenv("RAG_FIGURES_DIR") or str(RAG_DATASET_DIR / "figures"))
-FIGURE_ID_RE = re.compile(r"^[0-9a-f]{20}$")
-_engine = None
-_engine_lock = threading.Lock()
-_managed_engines = {}
-
-
-def _get_managed_engine(route, database):
-    from model_api import metrics
-    from rag_index import FuriosaClient
-    from rag_answer import AnswerEngine
-    key = database["path"]
-    with _engine_lock:
-        if key not in _managed_engines:
-            client = FuriosaClient(metrics=metrics, embedding_endpoint=route["endpoint"], embedding_model=route["model"],
-                                   embedding_provider="ollama" if route["provider"] == "ollama" else "openai")
-            client.embed_headers = {"Authorization": f"Bearer {route['api_key']}"} if route.get("api_key") else {}
-            _managed_engines[key] = AnswerEngine(Path(key), client)
-        return _managed_engines[key]
-
-
-def _get_engine():
-    """검색 엔진은 무거워(색인 로드·형태소 분석기) 한 번만 만든다.
-    Qdrant 로컬 모드는 한 프로세스만 폴더를 열 수 있어, 서버 실행 중에는 rag_index.py CLI를 함께 쓸 수 없다."""
-    global _engine
-    with _engine_lock:
-        if _engine is None:
-            if not (RAG_DB_DIR / "qdrant").exists() or not bm25_store.exists(RAG_DB_DIR):
-                raise HTTPException(503, "검색 색인이 없다. dataset_builder.py → rag_index.py build 를 먼저 실행한다.")
-            from rag_answer import AnswerEngine
-            _engine = AnswerEngine(RAG_DB_DIR)
-        return _engine
-
-
-@app.on_event("startup")
-async def _warm_rag() -> None:
-    # 첫 질문이 느리지 않도록 색인을 미리 올린다(없으면 조용히 건너뜀)
-    def warm():
-        from model_control import control
-        route = control.route("embedding")
-        database = control.database(route)
-        if database["ready"]:
-            _get_managed_engine(route, database)
-    threading.Thread(target=lambda: _safe(warm), daemon=True).start()
-
-
-@app.on_event("shutdown")
-async def _close_rag() -> None:
-    with _engine_lock:
-        for engine in _managed_engines.values():
-            engine.close()
-        _managed_engines.clear()
-
-
-def _safe(fn):
-    try:
-        return fn()
-    except Exception:
-        return None
-
-
-class AskRequest(BaseModel):
-    question: str = Field(min_length=2, max_length=500)
-    # 근거 수. 생략하면 관리자 설정의 형식별 근거 수를 쓴다.
-    k: int | None = Field(None, ge=1, le=20)
-    year: int | None = None
-    style: Literal["report", "brief"] = "report"
-    # 한 화면에서 이어진 질문을 묶는 값(대화 기록 분석용). 브라우저가 만든다.
-    session_id: str = Field("", max_length=64, pattern=r"^[A-Za-z0-9_-]*$")
-
-
-def _ask_runtime(style: str):
-    """질문에 쓸 검색 엔진과 모델 경로. 준비되지 않은 것이 있으면 ValueError/HTTPException 으로 알린다."""
-    from model_control import control
-    settings = control.settings()
-    routes = {role: control.route(role, settings, require_ready=role != "vision") for role in ("embedding", "chat", "vision")}
-    database = control.database(routes["embedding"])
-    if not database["ready"]:
-        raise HTTPException(409, "선택한 임베딩 모델의 벡터DB가 없습니다. 장비·모델 탭에서 벡터DB를 생성하세요.")
-    local_answer = any(routes[r]["provider"] != "api" for r in ("chat", "vision"))
-    # 리랭커를 골랐는데 준비되지 않았으면 조용히 건너뛰지 않고 알린다(ValueError → 400).
-    reranker = control.rerank_route(settings)
-    # 답변 길이·근거 수·근거당 글자 수 등은 관리자 설정(rag_settings)에서 온다. 로컬 모델의 문맥은 8,192토큰이라
-    # 기본값은 실측(근거 8개×700자가 약 2,900토큰)에 맞춰 보고서에 근거당 1,000자를 준다.
-    runtime = {**routes, "rerank": reranker or False, "database": database.get("path", ""),
-               **rag_settings.runtime_values(rag_settings.store.load(), style, local_answer)}
-    return _get_managed_engine(routes["embedding"], database), runtime
-
-
-def _decorate(result: dict, runtime: dict) -> dict:
-    """화면이 쓰는 값을 덧붙인다: 도표 이미지 주소, 사용한 리랭커."""
-    sources = [{**s, "image_url": f"/api/figures/{s['figure_id']}" if s.get("figure_id") else ""}
-               for s in result.get("sources", [])]
-    return {**result, "sources": sources, "reranker": runtime["rerank"]["model"] if runtime["rerank"] else ""}
-
-
-ANSWER_FAILED = "답변 생성에 실패했습니다. 모델 서버 상태를 확인하세요."
-
-
-def _asker(request: Request) -> dict:
-    return getattr(request.state, "principal", None) or {}
-
-
-def _remember(req: AskRequest, runtime: dict, result: dict | None, error: str = "", who: dict | None = None) -> str:
-    """질문과 답을 대화 기록에 남긴다. 기록에 실패해도 답변은 그대로 나간다."""
-    request = {"question": req.question.strip(), "year": req.year, "style": req.style, "k": req.k or runtime.get("k"),
-               "session_id": req.session_id, "username": (who or {}).get("username", ""), "user_id": (who or {}).get("id", "")}
-    try:
-        return chat_history.store.record(request, result, runtime, error)
-    except Exception:
-        logger.exception("대화 기록 저장 실패")
-        return ""
-
-
-@app.post("/api/ask")
-async def ask(req: AskRequest, request: Request):
-    who = _asker(request)
-    try:
-        engine, runtime = await asyncio.to_thread(_ask_runtime, req.style)
-    except HTTPException:
-        raise
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from e
-    except Exception:
-        logger.exception("질의응답 준비 실패")
-        await asyncio.to_thread(_remember, req, {}, None, ANSWER_FAILED, who)
-        raise HTTPException(502, ANSWER_FAILED)
-    try:
-        res = await asyncio.to_thread(engine.answer, req.question.strip(), req.k or runtime["k"], req.year, True, runtime, req.style)
-    except ValueError as e:
-        await asyncio.to_thread(_remember, req, runtime, None, str(e), who)
-        raise HTTPException(400, str(e)) from e
-    except Exception:
-        logger.exception("질의응답 처리 실패")
-        await asyncio.to_thread(_remember, req, runtime, None, ANSWER_FAILED, who)
-        raise HTTPException(502, ANSWER_FAILED)
-    res = _decorate(res, runtime)
-    return {**res, "history_id": await asyncio.to_thread(_remember, req, runtime, res, "", who)}
-
-
-def _sse(event: str, data: dict) -> str:
-    return f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
-
-
-@app.post("/api/ask/stream")
-async def ask_stream(req: AskRequest, request: Request):
-    """답변을 생성되는 대로 보낸다(Server-Sent Events): sources → delta… → done, 실패하면 error."""
-    who = _asker(request)
-    try:
-        engine, runtime = await asyncio.to_thread(_ask_runtime, req.style)
-    except HTTPException:
-        raise
-    except ValueError as e:
-        raise HTTPException(400, str(e)) from e
-
-    def events():
-        try:
-            for event in engine.answer_stream(req.question.strip(), req.k or runtime["k"], req.year, True, runtime, req.style):
-                name = event["event"]
-                body = {k: v for k, v in event.items() if k != "event"}
-                if name in {"sources", "done"}:
-                    body = _decorate(body, runtime)
-                if name == "done":
-                    body = {**body, "history_id": _remember(req, runtime, body, "", who)}
-                yield _sse(name, body)
-        except ValueError as e:
-            _remember(req, runtime, None, str(e), who)
-            yield _sse("error", {"detail": str(e)})
-        except Exception:
-            logger.exception("질의응답 처리 실패")
-            _remember(req, runtime, None, ANSWER_FAILED, who)
-            yield _sse("error", {"detail": ANSWER_FAILED})
-
-    return StreamingResponse(events(), media_type="text/event-stream",
-                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
-
-
-def _answer_models() -> dict:
-    """지금 답변에 쓰는 모델이 로컬인지와 그 문맥 크기. 모델 설정에 문제가 있으면 모르는 것으로 둔다."""
-    from model_control import control
-    settings = control.settings()
-    routes = [_safe(lambda role=role: control.route(role, settings, require_ready=False)) for role in ("chat", "vision")]
-    chat_route = routes[0] or {}
-    return {"local": any(r and r["provider"] != "api" for r in routes),
-            "context_tokens": chat_route.get("context"), "chat_model": chat_route.get("model", "")}
-
-
-def _rag_settings_view() -> dict:
-    from rag_answer import STYLES
-    settings, models = rag_settings.store.load(), _answer_models()
-    return {"settings": settings.model_dump(), "defaults": rag_settings.RagSettings().model_dump(),
-            "customized": rag_settings.store.customized(), "problem": rag_settings.store.problem(), "fields": rag_settings.field_specs(), "models": models,
-            "budget": rag_settings.budget(settings, local=models["local"], context_tokens=models["context_tokens"],
-                                          prompt_chars={style: len(prompt) for style, prompt in STYLES.items()})}
-
-
-@app.get("/api/rag/settings")
-async def get_rag_settings():
-    return await asyncio.to_thread(_rag_settings_view)
-
-
-@app.put("/api/rag/settings")
-async def save_rag_settings(req: rag_settings.RagSettings):
-    """값의 범위와 서로 맞는지는 RagSettings 가 검사한다(어긋나면 422). 다음 질문부터 적용된다."""
-    await asyncio.to_thread(rag_settings.store.save, req)
-    return await asyncio.to_thread(_rag_settings_view)
-
-
-@app.delete("/api/rag/settings")
-async def reset_rag_settings():
-    await asyncio.to_thread(rag_settings.store.reset)
-    return await asyncio.to_thread(_rag_settings_view)
-
-
-@app.get("/api/figures/{figure_id}")
-async def figure_image(figure_id: str):
-    if not FIGURE_ID_RE.match(figure_id):
-        raise HTTPException(400, "잘못된 도표 ID")
-    path = RAG_FIGURES_DIR / f"{figure_id}.png"
-    if not path.exists():
-        from version_store import store
-        path = next((Path(d["path"]) / "figures" / f"{figure_id}.png" for d in store.datasets()
-                     if (Path(d["path"]) / "figures" / f"{figure_id}.png").exists()), path)
-    if not path.exists():
-        raise HTTPException(404, "도표 이미지가 없다.")
-    return FileResponse(path, media_type="image/png")
-
-
-@app.get("/api/rag/status")
-async def rag_status(request: Request):
-    from model_control import control
-    try:
-        route = await asyncio.to_thread(control.route, "embedding", require_ready=False)
-        database = control.database(route)
-    except ValueError:
-        database = {"ready": False}
-    from version_store import store
-    dataset = database.get("dataset") or next((d for d in await asyncio.to_thread(store.datasets)
-        if d["sha256"] == database.get("dataset_sha256")), {})
-    stats_path = Path(dataset.get("snapshot_path") or dataset.get("path") or database.get("dataset_path") or RAG_DATASET_DIR) / "build_stats.json"
-    stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.exists() else {}
-    titles = dataset.get("titles") or sorted({f["title"] for f in stats.get("files", [])})
-    years = sorted({int(y) for t in titles for y in re.findall(r"(19[5-9]\d|20[0-4]\d)", t)}, reverse=True)
-    status = {
-        "index_ready": database["ready"],
-        "engine_loaded": database.get("path") in _managed_engines,
-        "documents": titles,
-        "years": years,
-        "chunks": database.get("points", 0),
-        "figure_chunks": stats.get("figure_chunks", 0),
-    }
-    # 색인 경로·데이터셋 내역은 운영 정보다. 질의응답만 쓰는 계정에는 주지 않는다.
-    return {**status, "database": database} if _asker(request).get("role") == "admin" else status
 
 
 if __name__ == "__main__":

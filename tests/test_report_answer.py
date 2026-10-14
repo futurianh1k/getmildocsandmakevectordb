@@ -9,6 +9,7 @@ from fastapi.testclient import TestClient
 
 import ai_transport
 import app as app_mod
+import ask_api
 import rag_answer
 from performance import UsageMetrics
 from rag_settings import RagSettings, runtime_values
@@ -212,7 +213,7 @@ def stub(monkeypatch):
     def install(engine):
         holder["engine"] = engine
         route = {"provider": "ollama", "model": "qwen3:14b", "endpoint": "http://x/v1", "api_key": ""}
-        monkeypatch.setattr(app_mod, "_ask_runtime", lambda style: (engine, {"chat": route, "vision": route, "rerank": False,
+        monkeypatch.setattr(ask_api, "_ask_runtime", lambda style: (engine, {"chat": route, "vision": route, "rerank": False,
                             **runtime_values(RagSettings(), style, local=True)}))
         return TestClient(app_mod.app)
 

@@ -56,7 +56,7 @@ dataset/chunks.jsonl (최종)
 vectordb/qdrant, vectordb/bm25.json (기존 bm25.pkl은 데이터 전용 로더로 읽는다)
   │  rag_answer.py       하이브리드 검색 → Qwen3-Reranker → 답변 생성(EXAONE / gpt-oss / Qwen3-VL)
   ▼
-app.py  /api/ask, /api/figures/<id>, /api/rag/status  →  static/ (질의응답 탭)
+ask_api.py  /api/ask, /api/figures/<id>, /api/rag/status  →  static/ (질의응답 탭)
 ```
 
 수집(`data/runs`)과 데이터셋 생성은 분리돼 있다. 데이터셋은 모든 작업 폴더를 모아 만들기 때문에 청킹 방식을 바꿔도 다시 수집할 필요가 없다.
@@ -81,7 +81,7 @@ app.py  /api/ask, /api/figures/<id>, /api/rag/status  →  static/ (질의응답
 | `ocr_local.py` | Paddle GPU / Tesseract CPU의 고정 페이지 비교와 결과 캐시 |
 | `serve_models.py` | GPU별 Ollama 실행과 vLLM 실행 계획 |
 | `build_vectordb.py` | 데이터셋·색인 생성, 검증과 성능 기록 CLI |
-| `app.py`, `static/` | 5개 탭의 웹 UI, 수집 기록·질의응답 API |
+| `app.py`, `static/` | 웹 UI, 수집 작업 API, 서버 시작·종료(lifespan). 질의응답·RAG 설정·도표·색인 상태는 `ask_api.py`, 계정은 `auth_api.py`, 대화 기록은 `history_api.py`, 평가셋은 `eval_api.py`, 장비·모델·VectorDB는 `model_api.py` |
 | `models.py` | 설정 기본값, `.env`의 `LLM_API_KEY` 읽기 |
 
 생성물 폴더(`data/`, `dataset/`, `vectordb/`, `eval/`)와 `.env`는 git에 올리지 않는다.

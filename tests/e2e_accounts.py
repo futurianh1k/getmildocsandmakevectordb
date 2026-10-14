@@ -48,7 +48,8 @@ def main():
         chat_history.store = chat_history.ChatHistoryStore(root / "chat-history.db")
         eval_cases.store = eval_cases.EvalStore(root / "chat-history.db")
         engine = Engine()
-        application._ask_runtime = lambda style: (engine, {"rerank": False, **rag_settings.runtime_values(rag_settings.RagSettings(), style, local=True)})
+        import ask_api
+        ask_api._ask_runtime = lambda style: (engine, {"rerank": False, **rag_settings.runtime_values(rag_settings.RagSettings(), style, local=True)})
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))
             port = listener.getsockname()[1]
