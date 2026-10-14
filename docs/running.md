@@ -27,7 +27,10 @@
 | `./scripts/server.sh status` | 서비스별 실행 여부, pid, 주소, 인증 설정 여부 |
 | `./scripts/server.sh logs [web\|text\|vision\|rerank]` | 로그를 따라가며 보기(Ctrl+C로 종료) |
 
-터미널을 닫거나 로그아웃해도 서버는 계속 돈다. 장비를 재부팅하면 다시 `start`해야 한다(자동 시작은 설정하지 않았다).
+**systemd 서비스로 설치되어 있다**(2026-10-14, `./scripts/systemd.sh install`). 위 명령은 그대로 쓰면 되고, 안에서 `systemctl --user`에 맡긴다.
+- 서버가 죽으면 5초 뒤 다시 뜨고, 장비를 재부팅하면 저절로 뜬다(linger 켜짐).
+- `status`에 `· systemd`가 붙은 서비스가 systemd가 관리하는 것이다.
+- 설치·백업·복원·장애 대응은 [operations.md](operations.md)를 본다.
 
 ## 무엇이 어디서 도는가
 

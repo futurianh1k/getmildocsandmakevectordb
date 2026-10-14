@@ -10,11 +10,17 @@
 #   ./scripts/server.sh restart [web|models|all]
 #   ./scripts/server.sh status
 #   ./scripts/server.sh logs [web|text|vision|rerank]    # 로그를 따라가며 본다 (Ctrl+C 로 종료)
+#   ./scripts/server.sh run <web|text|vision|rerank>      # 전경 실행 (systemd 가 쓴다)
+#
+# ./scripts/systemd.sh install 로 systemd 서비스로 설치하면 start/stop/restart 는 systemctl --user 에 맡긴다.
+# 그때부터 서버가 죽으면 다시 뜨고, 재부팅하면 저절로 뜬다.
 #
 # 환경변수: HOST(기본 127.0.0.1), PORT(기본 8000)
 # 터미널에 붙여서 개발용으로 띄우려면 ./scripts/run.sh 를 쓴다.
 #
 set -euo pipefail
+# 아래에서 저장소 루트로 옮겨 가므로, 자기 자신은 절대 경로로 부른다(어느 폴더에서 실행해도 된다).
+SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
 
 HOST="${HOST:-127.0.0.1}" PORT="${PORT:-8000}"
@@ -74,22 +80,60 @@ gpu_count() {
 }
 
 token_set() { [[ -n ${APP_API_TOKEN:-} ]] || grep -Eq '^(export +)?APP_API_TOKEN=.+' .env 2>/dev/null; }
+# 계정이 하나라도 있으면 웹은 로그인을 요구한다(accounts.py).
+accounts_exist() { "$PY" -c 'import accounts, sys; sys.exit(0 if accounts.store.has_users() else 1)' 2>/dev/null; }
+auth_set() { token_set || accounts_exist; }
+
+# systemd 사용자 서비스로 설치·활성화됐는가(./scripts/systemd.sh install)
+unit() { echo "mnd-rag-$1.service"; }
+managed() { command -v systemctl >/dev/null && systemctl --user is-enabled --quiet "$(unit "$1")" 2>/dev/null; }
 
 # 인증 없이 밖에서 닿는 주소로 여는 것을 막는다.
 check_exposure() {
-  if [[ $HOST != 127.0.0.1 && $HOST != localhost && $HOST != ::1 ]] && ! token_set; then
-    die "$HOST 로 열려면 .env 에 APP_API_TOKEN 을 설정해야 한다. 인증 없이 외부에 노출하지 않는다."
+  if [[ $HOST != 127.0.0.1 && $HOST != localhost && $HOST != ::1 ]] && ! auth_set; then
+    die "$HOST 로 열려면 관리자 계정(python accounts.py add <이름> --admin)을 만들거나 .env 에 APP_API_TOKEN 을 설정해야 한다. 인증 없이 외부에 노출하지 않는다."
   fi
   # Tailscale Funnel 은 공개 인터넷에 노출한다. 그 대상 포트를 인증 없이 쓰지 않는다.
-  if command -v tailscale >/dev/null && ! token_set \
+  if command -v tailscale >/dev/null && ! auth_set \
      && tailscale serve status 2>/dev/null | grep -A5 '(Funnel on)' | grep -q "127\.0\.0\.1:$PORT\b"; then
-    die "포트 $PORT 는 Tailscale Funnel 로 공개 인터넷에 열려 있다. APP_API_TOKEN 을 설정하거나 다른 포트를 쓴다."
+    die "포트 $PORT 는 Tailscale Funnel 로 공개 인터넷에 열려 있다. 관리자 계정이나 APP_API_TOKEN 을 설정하거나 다른 포트를 쓴다."
   fi
 }
 
 rotate_log() {
   local log=${LOGFILE[$1]}
   if [[ -f $log ]] && (( $(stat -c %s "$log") > LOG_ROTATE_BYTES )); then mv -f "$log" "$log.1"; fi
+}
+
+# systemd 가 띄운 서버: 서비스가 살아 있고 응답할 때까지 기다린다.
+wait_managed() {
+  local name=$1 tries=${WAIT_TRIES[$1]}
+  for ((i = 0; i < tries; i++)); do
+    systemctl --user is-failed --quiet "$(unit "$name")" && return 1
+    systemctl --user is-active --quiet "$(unit "$name")" && healthy "$name" && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+# 전경 실행. 로그와 pid 파일은 start 와 같은 곳을 쓴다. exec 하므로 pid 는 그대로 서버의 pid 가 된다.
+run_one() {
+  local name=$1
+  [[ -n ${PIDFILE[$name]:-} ]] || die "run 대상: web | text | vision | rerank"
+  [[ $name == web ]] && check_exposure
+  rotate_log "$name"
+  echo "--- $(date '+%F %T') ${LABEL[$name]} 시작 ---" >>"${LOGFILE[$name]}"
+  echo $$ >"${PIDFILE[$name]}"
+  exec >>"${LOGFILE[$name]}" 2>&1 </dev/null
+  case $name in
+    web) exec "$PY" -m uvicorn app:app --host "$HOST" --port "$PORT" ;;
+    rerank)
+      [[ -x $MODELS_PY ]] || die "로컬 리랭커에는 .venv-models 가 필요하다."
+      CUDA_VISIBLE_DEVICES="$(rerank_gpu_uuid)"
+      export CUDA_VISIBLE_DEVICES
+      exec "$MODELS_PY" local_rerank_server.py --device cuda:0 --port "$RERANK_PORT" ;;
+    *) exec "$PY" serve_models.py --role "$name" ;;
+  esac
 }
 
 wait_healthy() {
@@ -113,20 +157,23 @@ start_one() {
   if [[ $name == web ]]; then port=$PORT; else port=${MODEL_PORT[$name]}; fi
   port_open "$port" && die "${LABEL[$name]}: 포트 $port 를 다른 프로세스가 쓰고 있다. (ss -ltnp | grep :$port 로 확인)"
   [[ $name == web ]] && check_exposure
-  rotate_log "$name"
-  echo "--- $(date '+%F %T') ${LABEL[$name]} 시작 ---" >>"${LOGFILE[$name]}"
-  # setsid: 이 스크립트나 터미널이 끝나도 서버는 계속 돈다.
-  if [[ $name == web ]]; then
-    setsid nohup "$PY" -m uvicorn app:app --host "$HOST" --port "$PORT" >>"${LOGFILE[$name]}" 2>&1 </dev/null &
-  elif [[ $name == rerank ]]; then
+  if [[ $name == rerank ]]; then
     [[ -x $MODELS_PY ]] || die "로컬 리랭커에는 .venv-models 가 필요하다. docs/on-premise.md 의 설치 절차를 따른다."
     (( $(gpu_count) >= 1 )) || die "로컬 리랭커에는 GPU 가 필요하다. 웹 UI 에서 API 리랭커를 고른다."
     echo "${LABEL[$name]}: 시작 중… 첫 실행은 모델 다운로드로 몇 분 걸릴 수 있다."
-    CUDA_VISIBLE_DEVICES="$(rerank_gpu_uuid)" setsid nohup "$MODELS_PY" local_rerank_server.py \
-      --device cuda:0 --port "$RERANK_PORT" >>"${LOGFILE[$name]}" 2>&1 </dev/null &
-  else
-    setsid nohup "$PY" serve_models.py --role "$name" >>"${LOGFILE[$name]}" 2>&1 </dev/null &
   fi
+  if managed "$name"; then
+    systemctl --user start "$(unit "$name")"
+    if wait_managed "$name"; then
+      echo "${LABEL[$name]}: 시작됨 (systemd $(unit "$name"), pid $(cat "${PIDFILE[$name]}"), $(service_url "$name"))"
+      return 0
+    fi
+    echo "${LABEL[$name]}: 시작 실패. systemctl --user status $(unit "$name") 와 로그 마지막 부분:" >&2
+    tail -n 15 "${LOGFILE[$name]}" >&2
+    return 1
+  fi
+  # setsid: 이 스크립트나 터미널이 끝나도 서버는 계속 돈다. run 이 exec 하므로 pid 는 서버의 pid 다.
+  setsid nohup "$SELF" run "$name" >/dev/null 2>&1 </dev/null &
   echo $! >"${PIDFILE[$name]}"
   if wait_healthy "$name"; then
     echo "${LABEL[$name]}: 시작됨 (pid $(cat "${PIDFILE[$name]}"), $(service_url "$name"))"
@@ -139,6 +186,13 @@ start_one() {
 
 stop_one() {
   local name=$1 pid
+  if managed "$name"; then
+    # systemd 가 관리하는 서버를 직접 죽이면 Restart 정책에 따라 다시 뜰 수 있다. systemctl 로 내린다.
+    systemctl --user stop "$(unit "$name")"
+    rm -f "${PIDFILE[$name]}"
+    echo "${LABEL[$name]}: 중지됨 (systemd $(unit "$name"))"
+    return 0
+  fi
   if ! pid=$(running_pid "$name"); then
     echo "${LABEL[$name]}: 실행 중이 아님"
     rm -f "${PIDFILE[$name]}"
@@ -175,12 +229,14 @@ status() {
   for name in text vision rerank web; do
     if pid=$(running_pid "$name"); then
       if healthy "$name"; then state="실행 중"; else state="프로세스는 있으나 응답 없음"; fi
-      printf '%-34s %s (pid %s, %s)\n' "${LABEL[$name]}" "$state" "$pid" "$(service_url "$name")"
+      printf '%-34s %s (pid %s, %s)%s\n' "${LABEL[$name]}" "$state" "$pid" "$(service_url "$name")" "$(managed "$name" && echo ' · systemd')"
     else
-      printf '%-34s 꺼짐\n' "${LABEL[$name]}"
+      printf '%-34s 꺼짐%s\n' "${LABEL[$name]}" "$(managed "$name" && echo ' · systemd')"
     fi
   done
-  token_set && echo "인증: APP_API_TOKEN 설정됨" || echo "인증: 없음 (APP_API_TOKEN 미설정)"
+  if accounts_exist; then echo "인증: 계정 로그인 (accounts.py)$(token_set && echo ' · 스크립트용 APP_API_TOKEN 설정됨')"
+  elif token_set; then echo "인증: APP_API_TOKEN"
+  else echo "인증: 없음 (이 기기에서만 열린다)"; fi
 }
 
 command=${1:-status} target=${2:-all}
@@ -200,14 +256,16 @@ case "$command" in
     for name in $(echo "$list" | tr ' ' '\n' | tac); do stop_one "$name"; done
     ;;
   restart)
-    "$0" stop "$target"
-    "$0" start "$target"
+    "$SELF" stop "$target"
+    "$SELF" start "$target"
     ;;
   status) status ;;
+  run) run_one "$target" ;;
+  services) services "$target" ;;   # systemd.sh 가 설치할 대상을 묻는다
   logs)
     name=${2:-web}
     [[ -n ${LOGFILE[$name]:-} ]] || die "logs 대상: web | text | vision | rerank"
     exec tail -n 50 -F "${LOGFILE[$name]}"
     ;;
-  *) sed -n '3,15p' "$0" | sed 's/^# \{0,1\}//'; exit 2 ;;
+  *) sed -n '3,19p' "$SELF" | sed 's/^# \{0,1\}//'; exit 2 ;;
 esac
