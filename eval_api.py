@@ -4,10 +4,13 @@ from __future__ import annotations
 import asyncio
 import threading
 
-from fastapi import APIRouter, HTTPException
+from typing import Literal
+
+from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 import chat_history
+import eval_candidates
 import eval_cases
 
 router = APIRouter()
@@ -20,6 +23,68 @@ class PromoteRequest(BaseModel):
 
 class RunRequest(BaseModel):
     name: str = Field("", max_length=200)
+
+
+class GenerateRequest(BaseModel):
+    n: int = Field(60, ge=0, le=300)
+    refusals: bool = True
+
+
+class CandidateReview(BaseModel):
+    action: Literal["approve", "reject"]
+    question: str = Field("", max_length=500)
+    answer: str = Field("", max_length=20000)
+    note: str = Field("", max_length=2000)
+
+
+# 후보 만들기는 몇 분 걸린다(로컬 모델이 청크마다 질문을 쓴다). 한 번에 하나만 돌린다.
+_generation: dict = {"running": False, "done": 0, "total": 0, "report": None, "error": ""}
+
+
+@router.get("/api/eval/candidates")
+async def list_candidates(status: Literal["pending", "approved", "rejected"] = "pending"):
+    # 상태를 먼저 떠 둔다. 목록을 읽은 뒤에 뜨면, 그 사이 끝난 생성이 '끝남'으로 보이면서 마지막 후보는 목록에 빠진다
+    # (화면은 끝났으면 다시 읽지 않는다).
+    generation = dict(_generation)
+    items = await asyncio.to_thread(eval_candidates.store.items, status)
+    return {"counts": await asyncio.to_thread(eval_candidates.store.counts), "items": items, "generation": generation}
+
+
+@router.post("/api/eval/candidates/generate")
+async def generate_candidates(req: GenerateRequest):
+    # 확인과 표시 사이에 await 가 없어 이벤트 루프 안에서 한 요청만 통과한다.
+    if _generation["running"]:
+        raise HTTPException(409, "이미 후보를 만들고 있습니다.")
+    _generation.update(running=True, done=0, total=req.n, report=None, error="")
+    try:
+        chunks, ask, model = await asyncio.to_thread(eval_candidates.local_generator)
+    except ValueError as exc:
+        _generation.update(running=False)
+        raise HTTPException(400, str(exc)) from exc
+
+    def work() -> None:
+        try:
+            report = eval_candidates.generate(eval_candidates.store, chunks, req.n, ask, model, refusals=req.refusals,
+                                              progress=lambda done, total: _generation.update(done=done, total=total))
+            _generation.update(report=report)
+        except Exception as exc:
+            _generation.update(error=str(exc))
+        finally:
+            _generation.update(running=False)
+    threading.Thread(target=work, daemon=True).start()
+    return dict(_generation)
+
+
+@router.put("/api/eval/candidates/{candidate_id}")
+async def review_candidate(candidate_id: str, req: CandidateReview, request: Request):
+    reviewer = (getattr(request.state, "principal", None) or {}).get("username") or "-"
+    try:
+        result = await asyncio.to_thread(eval_candidates.store.review, candidate_id, req.action, reviewer, req.question, req.answer, req.note)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if result is None:
+        raise HTTPException(404, "후보가 없습니다.")
+    return result
 
 
 @router.get("/api/eval/cases")

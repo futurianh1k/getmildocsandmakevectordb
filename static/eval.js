@@ -6,6 +6,8 @@
   const pct = value => value == null ? '-' : `${Math.round(value * 100)}%`;
   const RUN_STATE = {running: '진행 중', complete: '완료', failed: '실패', interrupted: '서버 재시작으로 중단'};
   const STATUS = {answered: '답변함', not_found: '자료 없음', error: '실패'};
+  const KIND = {history: '대화 기록', text: '본문', table: '표', figure: '도표', out_of_scope: '범위 밖', not_in_sources: '자료에 없음',
+                false_premise: '틀린 전제', opinion: '의견 요청'};
   let openRun = null, timer = null;
 
   async function api(path, method = 'GET', body) {
@@ -27,18 +29,23 @@
     el('evalCases').replaceChildren(...cases.map(c => {
       const row = n('div', null, 'jobRow');
       row.append(n('b', c.question), n('p', `기준 답: ${c.reference_answer.replace(/\s+/g, ' ').slice(0, 140)}${c.reference_answer.length > 140 ? '…' : ''}`, 'hint'),
-                 n('p', `${c.year ? `${c.year}년판 지정 · ` : ''}${c.style === 'brief' ? '간결' : '보고서'} · 기준 근거 ${c.reference_sources.length}곳 · 추가 ${time(c.created_at)}`, 'hint'),
+                 n('p', [KIND[c.kind] || c.kind, c.expect === 'refuse' ? '답하지 않아야 함' : '', c.year ? `${c.year}년판 지정` : '',
+                         c.style === 'brief' ? '간결' : '보고서', `기준 근거 ${c.reference_sources.length}곳`, `추가 ${time(c.created_at)}`,
+                         c.approved_by && `승인 ${c.approved_by}`].filter(Boolean).join(' · '), 'hint'),
                  button('평가셋에서 빼기', async () => { if (window.confirm('이 항목을 평가셋에서 뺄까요? 지난 실행 결과는 남습니다.')) { await api(`/api/eval/cases/${c.id}`, 'DELETE'); await loadCases(); } }));
       return row;
     }));
   }
+
+  window.reloadEvalCases = () => loadCases().catch(() => {});   // 후보를 승인하면 목록을 다시 그린다(candidates.js)
 
   function summaryText(run) {
     const s = run.summary || {};
     if (run.status === 'running') return `진행 중 — ${run.done ?? 0}번째 항목까지 마침`;
     if (!s.total) return RUN_STATE[run.status] || run.status;
     return `${s.total}개 중 확인 필요 ${s.check}개 · 답변함 ${s.answered} · 자료 없음 ${s.not_found} · 실패 ${s.error}` +
-      ` · 기준 수치 재현 ${pct(s.number_recall)} · 기준 근거 재검색 ${pct(s.source_recall)} · 평균 ${s.average_seconds ?? '-'}초`;
+      ` · 기준 수치 재현 ${pct(s.number_recall)} · 기준 근거 재검색 ${pct(s.source_recall)} · 평균 ${s.average_seconds ?? '-'}초` +
+      (s.refuse_total ? ` · 답하지 않아야 할 질문 ${s.refuse_total}개 중 ${s.refused}개 거부` : '');
   }
 
   async function loadRuns() {

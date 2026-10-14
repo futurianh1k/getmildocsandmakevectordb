@@ -54,6 +54,21 @@ CREATE TABLE IF NOT EXISTS eval_results (
     PRIMARY KEY (run_id, case_id)
 );
 """
+# 나중에 더한 열. kind: history(대화 기록에서 올림) 또는 후보의 종류(text·table·figure·out_of_scope 등),
+# expect: answer(기준 답과 견준다) / refuse('확인할 수 없습니다'로 답해야 통과), approved_by: 후보를 승인한 사람.
+CASE_COLUMNS = {"kind": "TEXT NOT NULL DEFAULT 'history'", "expect": "TEXT NOT NULL DEFAULT 'answer'",
+                "approved_by": "TEXT NOT NULL DEFAULT ''"}
+EXPECTS = ("answer", "refuse")
+
+
+def _prepare(connection: sqlite3.Connection) -> None:
+    connection.executescript(SCHEMA)
+    present = {row[1] for row in connection.execute("PRAGMA table_info(eval_cases)")}
+    for column, ddl in CASE_COLUMNS.items():
+        if column not in present:
+            connection.execute(f"ALTER TABLE eval_cases ADD COLUMN {column} {ddl}")
+
+
 # 이 프로세스가 돌리고 있는 실행. 여기 없는데 '진행 중'으로 남은 실행은 서버가 꺼지며 끊긴 것이다.
 ACTIVE: set[str] = set()
 
@@ -71,13 +86,16 @@ def _numbers(text: str) -> list[str]:
     return found
 
 
-def compare(reference_answer: str, reference_sources: list[dict], result: dict | None) -> dict:
+def compare(reference_answer: str, reference_sources: list[dict], result: dict | None, expect: str = "answer") -> dict:
     """새 답을 기준 답과 견준다. result 가 None 이면 답을 내지 못한 것이다.
     number_recall: 기준 답의 수치 가운데 새 답에도 있는 비율. source_recall: 기준 근거(문서·쪽) 가운데 다시 검색된 비율.
-    견줄 것이 없으면 None."""
+    견줄 것이 없으면 None. expect=refuse 인 항목은 '확인할 수 없습니다'로 답했을 때만 통과한다."""
     if result is None:
         return {"status": "error", "number_recall": None, "source_recall": None, "missing_numbers": [], "verdict": "check"}
     status = chat_history._status(result)
+    if expect == "refuse":
+        return {"status": status, "number_recall": None, "source_recall": None, "missing_numbers": [],
+                "verdict": "ok" if status == "not_found" else "check"}
     answer = result.get("answer") or ""
     wanted = _numbers(reference_answer)
     missing = [n for n in wanted if not re.search(r"(?<![\d.,])" + re.escape(n) + r"(?!\d)", answer)]
@@ -98,7 +116,10 @@ def _average(values: list[float | None]) -> float | None:
 
 def summarise(results: list[dict]) -> dict:
     by_status = {s: sum(r["status"] == s for r in results) for s in chat_history.STATUSES}
+    refuse = [r for r in results if r.get("expect") == "refuse"]
     return {"total": len(results), **by_status, "check": sum(r["verdict"] == "check" for r in results),
+            # 답하지 말아야 할 항목 가운데 실제로 '확인할 수 없습니다'라고 답한 수
+            "refuse_total": len(refuse), "refused": sum(r["verdict"] == "ok" for r in refuse),
             "number_recall": _average([r["number_recall"] for r in results]),
             "source_recall": _average([r["source_recall"] for r in results]),
             "average_seconds": _average([r.get("seconds") for r in results])}
@@ -107,7 +128,7 @@ def summarise(results: list[dict]) -> dict:
 class EvalStore:
     def __init__(self, path: Path | None = None):
         self.path = path or chat_history.ROOT / "data/chat-history.db"
-        self._db = sqlite_init.Initialiser(self.path, lambda connection: connection.executescript(SCHEMA))
+        self._db = sqlite_init.Initialiser(self.path, _prepare)
 
     def _connect(self) -> sqlite3.Connection:
         return self._db.connect()
@@ -127,11 +148,25 @@ class EvalStore:
         sources = [{k: s.get(k) for k in ("title", "edition", "page_start", "page_end")}
                    for s in turn.get("sources", []) if s.get("n") in cited]
         with closing(self._connect()) as db, db:
-            db.execute("INSERT INTO eval_cases VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(turn_id) DO UPDATE SET "
+            db.execute("INSERT INTO eval_cases (id, created_at, turn_id, question, year, style, reference_answer, reference_sources) "
+                       "VALUES (?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(turn_id) DO UPDATE SET "
                        "reference_answer = excluded.reference_answer, reference_sources = excluded.reference_sources",
                        (uuid.uuid4().hex, _now(), turn["id"], turn["question"], turn.get("year"), turn.get("style") or "report",
                         reference, json.dumps(sources, ensure_ascii=False)))
             return self._case(db.execute("SELECT * FROM eval_cases WHERE turn_id = ?", (turn["id"],)).fetchone())
+
+    def add_case(self, question: str, reference_answer: str, reference_sources: list[dict], kind: str, expect: str,
+                 approved_by: str, year: int | None = None, style: str = "report") -> dict:
+        """사람이 승인한 후보를 평가 항목으로 넣는다(대화 기록과 이어지지 않는다)."""
+        if expect not in EXPECTS:
+            raise ValueError(f"expect 는 {', '.join(EXPECTS)} 중 하나입니다.")
+        case_id = uuid.uuid4().hex
+        with closing(self._connect()) as db, db:
+            db.execute("INSERT INTO eval_cases (id, created_at, question, year, style, reference_answer, reference_sources, kind, expect, "
+                       "approved_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                       (case_id, _now(), question, year, style, reference_answer, json.dumps(reference_sources, ensure_ascii=False),
+                        kind, expect, approved_by))
+            return self._case(db.execute("SELECT * FROM eval_cases WHERE id = ?", (case_id,)).fetchone())
 
     def cases(self) -> list[dict]:
         with closing(self._connect()) as db:
@@ -157,7 +192,7 @@ class EvalStore:
 
     def save_result(self, run_id: str, position: int, case: dict, record: dict) -> None:
         # 항목을 나중에 고치거나 지워도 이 실행이 무엇과 견줬는지 남도록 질문과 기준 답을 함께 둔다.
-        record = {"question": case["question"], "year": case["year"], "style": case["style"],
+        record = {"question": case["question"], "year": case["year"], "style": case["style"], "expect": case.get("expect", "answer"),
                   "reference_answer": case["reference_answer"], "reference_sources": case["reference_sources"], **record}
         with closing(self._connect()) as db, db:
             db.execute("INSERT OR REPLACE INTO eval_results VALUES (?, ?, ?, ?)",
@@ -216,14 +251,15 @@ def run_cases(evals: EvalStore, run_id: str, cases: list[dict], answer: Callable
                 runtime = runtime or chat_history._runtime_view(used)
             except Exception:
                 logger.exception("평가 항목 실행 실패: %s", case["id"])
-                evals.save_result(run_id, position, case, {**compare(case["reference_answer"], case["reference_sources"], None),
+                evals.save_result(run_id, position, case, {**compare(case["reference_answer"], case["reference_sources"], None,
+                                                                   case.get("expect", "answer")),
                                                            "answer": "", "error": ANSWER_FAILED, "sources": [], "seconds": None})
                 continue
             timing = result.get("timing") or {}
             sources = [{k: s.get(k) for k in ("n", "title", "edition", "page_start", "page_end", "content_type")}
                        for s in result.get("sources", [])]
             evals.save_result(run_id, position, case, {
-                **compare(case["reference_answer"], case["reference_sources"], result),
+                **compare(case["reference_answer"], case["reference_sources"], result, case.get("expect", "answer")),
                 "answer": result.get("answer") or "", "error": "", "sources": sources, "cited": result.get("cited") or [],
                 "model": result.get("model") or "", "unverified": result.get("unverified") or [],
                 "truncated": bool(result.get("truncated")),

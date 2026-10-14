@@ -25,6 +25,7 @@ Windows 개발 이후 로컬 Linux의 2×RTX 4090에서 OCR 비교와 14B LLM·8
 | [security-hardening-20261011.md](security-hardening-20261011.md) | 코드 리뷰 결과, 개발 계획, 1단계 보안 하드닝(인증·경로·URL·엔드포인트·BM25) |
 | [garbled-ocr-20261012.md](garbled-ocr-20261012.md) | 글자가 깨진 6개 파일 316쪽 OCR 재처리, 새 데이터셋·벡터DB(현재 활성), 남은 일 |
 | [rag-settings.md](rag-settings.md) | 관리자 설정 탭: 답변 길이 상한·근거 수·검색 후보 수 등 RAG 조정값을 웹에서 변경 |
+| [evaluation.md](evaluation.md) | **평가셋 만들기**: 로컬 모델이 질문·정답 후보를 쓰고 사람이 근거와 대조해 승인. 답하지 말아야 할 질문, 채점 기준 |
 | [responsible-ai.md](responsible-ai.md) | **책임 있는 답변**: 근거가 없으면 모른다고 답한다. 지시문 원칙, 관련도 문턱, 근거 번호 없는 답 보류, 실제 모델 확인 결과와 한계 |
 | [answer-report.md](answer-report.md) | 보고서 형식 답변, 실시간 출력, 지어낸 내용을 잡는 보호 장치. **글자가 깨진 문서 4건 발견** |
 | [crawl-foundation-20261011.md](crawl-foundation-20261011.md) | 기관 레지스트리, robots·User-Agent·속도 정책, 전역 매니페스트, Phase 1 조사 프롬프트. **국방부 robots.txt로 신규 수집이 차단됨** |

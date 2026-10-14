@@ -116,7 +116,7 @@ def test_run_answers_every_case_and_summarises_against_the_reference(store, eval
     eval_cases.run_cases(evals, run_id, evals.cases(), answer)
     run = evals.run(run_id)
     assert run["status"] == "complete" and run["name"] == "모델 교체 후" and run["runtime"]["chat_model"] == "qwen3:14b"
-    assert run["summary"] == {"total": 2, "answered": 1, "not_found": 0, "error": 1, "check": 1,
+    assert run["summary"] == {"total": 2, "answered": 1, "not_found": 0, "error": 1, "check": 1, "refuse_total": 0, "refused": 0,
                               "number_recall": 1.0, "source_recall": 1.0, "average_seconds": 10.0}
     by_case = {r["case_id"]: r for r in run["results"]}
     assert by_case[first["id"]]["verdict"] == "ok" and by_case[first["id"]]["answer"].startswith("병장 봉급")
