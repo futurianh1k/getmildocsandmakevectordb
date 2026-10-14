@@ -65,9 +65,9 @@ ask_api.py  /api/ask, /api/figures/<id>, /api/rag/status  →  static/ (질의�
 
 | 파일 | 역할 |
 |---|---|
-| `crawler.py` | 분류별 수집. 목록 카드가 `javascript:jf_artclView(...)` 폼 제출 방식이라 클릭으로 들어가고 뒤로가기로 복귀. 이전 작업에서 받은 문서는 건너뜀 |
+| `crawler.py` | 분류별 수집. 목록 카드가 `javascript:jf_artclView(...)` 폼 제출 방식이라 클릭으로 들어가고 뒤로가기로 복귀. 이전 작업에서 받은 문서는 건너뜀. 페이지 탐색은 `crawl_pages.py`, 첨부 찾기·저장은 `crawl_attachments.py` |
 | `storage.py` | 문서 저장, `documents.csv/jsonl`, 완료 이력(`load_completed_urls_in_runs`) |
-| `dataset_builder.py` | 문서 선별, PDF 레이아웃 분석(`PdfAnalyzer`), OCR Markdown 분석(`OcrDoc`), 목차 기반 청킹, VLM 결과 병합 |
+| `dataset_builder.py` | 문서 선별, 목차 기반 청킹, VLM 결과 병합. PDF 레이아웃 분석(`PdfAnalyzer`)은 `pdf_layout.py`, OCR Markdown 분석(`OcrDoc`·`HybridDoc`)은 `ocr_docs.py` |
 | `ocr_scanned.py` | 스캔 페이지 OCR. 페이지별 캐시라 중단 후 이어서 실행 가능 |
 | `figure_enricher.py` | 도표·표 VLM 처리(영역 자르기, 프롬프트, 명칭 오독 교정, 수치 검증, 표 누락률) |
 | `rag_index.py` | 임베딩·색인 생성(바뀐 청크만 재계산), `Retriever`(하이브리드 검색 + 리랭킹) |

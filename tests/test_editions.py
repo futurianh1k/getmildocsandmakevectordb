@@ -6,6 +6,7 @@ import json
 import pymupdf
 
 import dataset_builder as db
+import pdf_layout
 
 BODY = "북한 특수작전군 병력은 20만여 명으로 평가된다. 전시 전·후방 지역에 침투한다."
 APPENDIX = "부록에 실린 연도별 국방비 현황과 주요 국방 통계 자료를 설명하는 문장이다."
@@ -115,13 +116,13 @@ def test_build_reuses_vlm_result_of_the_same_figure_from_another_file(tmp_path, 
 def test_appendix_start_ignores_sparse_tail_and_finds_large_appendix():
     from collections import Counter
     body, sparse = [Counter({10.0: 500})] * 20, [Counter({7.0: 5})] * 12
-    assert db.appendix_start(body + sparse) is None
-    assert db.appendix_start(body + [Counter()] * 12) is None
-    assert db.appendix_start([Counter({10.0: 300})] * 15 + [Counter({7.0: 900})] * 15) == 16   # 부록이 본문보다 긴 문서
+    assert pdf_layout.appendix_start(body + sparse) is None
+    assert pdf_layout.appendix_start(body + [Counter()] * 12) is None
+    assert pdf_layout.appendix_start([Counter({10.0: 300})] * 15 + [Counter({7.0: 900})] * 15) == 16   # 부록이 본문보다 긴 문서
 
 
 def cell(text, x0, y0, size=7.5):
-    return db.Line(1, x0, y0, x0 + 20, y0 + 8, size, "f", text)
+    return pdf_layout.Line(1, x0, y0, x0 + 20, y0 + 8, size, "f", text)
 
 
 def test_table_fragments_split_by_unruled_rows_are_merged():
@@ -129,7 +130,7 @@ def test_table_fragments_split_by_unruled_rows_are_merged():
     top, bottom = (55, 137, 238, 199), (92, 246, 202, 324)
     lines = [cell("1972년", 61, 186), cell("1,200", 101, 186), cell("1973년", 61, 202), cell("동결", 160, 202),
              cell("1976년", 61, 249), cell("2,260", 101, 249)]
-    assert db.merge_table_boxes([bottom, top], lines) == [(55, 137, 238, 324)]
+    assert pdf_layout.merge_table_boxes([bottom, top], lines) == [(55, 137, 238, 324)]
 
 
 def test_separate_tables_stay_separate():
@@ -138,7 +139,7 @@ def test_separate_tables_stay_separate():
     heading = [*rows, cell("병사 봉급 변화 추이", 61, 215, size=17.7)]
     caption = [*rows, cell("[도표 3-2] 국방비 추이", 61, 215)]
     side = (250, 137, 433, 199)
-    assert len(db.merge_table_boxes([top, bottom], rows)) == 2          # 사이가 비어 있고 떨어져 있다
-    assert len(db.merge_table_boxes([top, bottom], heading)) == 2       # 사이에 제목이 있다
-    assert len(db.merge_table_boxes([top, bottom], caption)) == 2       # 사이에 캡션이 있다
-    assert len(db.merge_table_boxes([top, side], rows)) == 2            # 좌우로 나란한 표
+    assert len(pdf_layout.merge_table_boxes([top, bottom], rows)) == 2          # 사이가 비어 있고 떨어져 있다
+    assert len(pdf_layout.merge_table_boxes([top, bottom], heading)) == 2       # 사이에 제목이 있다
+    assert len(pdf_layout.merge_table_boxes([top, bottom], caption)) == 2       # 사이에 캡션이 있다
+    assert len(pdf_layout.merge_table_boxes([top, side], rows)) == 2            # 좌우로 나란한 표
