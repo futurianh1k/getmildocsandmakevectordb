@@ -2,5 +2,8 @@
 -r requirements.txt
 
 pytest==8.4.2
+pytest-cov==7.0.0
+# 린트(설정은 pyproject.toml). ./scripts/check.sh 와 CI 가 쓴다
+ruff==0.14.0
 # tests/e2e_mock.py 가 시험용 PDF를 만들 때 쓴다
 reportlab==4.4.4

@@ -1,0 +1,25 @@
+# 도구 설정만 둔다(패키지로 배포하지 않는다).
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.coverage.run]
+source = ["."]
+omit = [".venv/*", "tests/*", "benchmark_*.py", "scripts/*"]
+
+[tool.coverage.report]
+skip_empty = true
+# 지금 단위 테스트만의 커버리지(62%)보다 조금 낮게 둔다. 테스트를 늘리면 올린다(목표 80%).
+fail_under = 60
+
+[tool.ruff]
+line-length = 200
+extend-exclude = ["data", "dataset", "vectordb", "eval"]
+
+[tool.ruff.lint]
+# 실제 결함(구문 오류, 정의되지 않은 이름, 쓰지 않는 import 등)만 본다. 모양은 강제하지 않는다.
+select = ["E9", "F"]
+
+[tool.ruff.lint.per-file-ignores]
+# 테스트는 다른 테스트 모듈의 fixture 를 import 해서 쓴다(stub 등).
+"tests/*" = ["F811"]

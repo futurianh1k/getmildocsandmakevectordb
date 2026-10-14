@@ -1,6 +1,5 @@
 """동일한 짧은 근거/질문으로 로컬/Furiosa LLM의 시간과 실제 usage를 기록한다."""
 import argparse
-import json
 from pathlib import Path
 
 import httpx

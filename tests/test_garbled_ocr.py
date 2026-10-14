@@ -5,7 +5,6 @@ import json
 from types import SimpleNamespace
 
 import pymupdf
-import pytest
 
 import dataset_builder as db
 import ocr_scanned as ocr

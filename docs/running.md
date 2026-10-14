@@ -94,6 +94,18 @@ echo "APP_API_TOKEN=$(openssl rand -hex 24)" >> .env
 
 Docker로 띄우는 방법은 [environment-linux.md](environment-linux.md)를 본다.
 
+### 점검(테스트)
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt   # 처음 한 번
+./scripts/check.sh            # 린트(ruff) + 단위·API 테스트와 커버리지
+./scripts/check.sh --e2e      # 위에 더해 실제 Chromium 브라우저 테스트(tests/e2e_*.py)
+```
+
+GitHub에 푸시하면 같은 점검이 CI(`.github/workflows/ci.yml`)에서 돈다. 커버리지 하한은 `pyproject.toml`의 `fail_under`다.
+지금은 단위 테스트만으로 62%이고, 수집기(`crawler.py`)는 브라우저 테스트(`e2e_mock.py`)로 검증해 수치에 잡히지 않는다. 목표는 80%다.
+브라우저 테스트는 계정·대화 기록을 임시 폴더로 바꿔 돌기 때문에 실제 `data/`의 계정이 있어도 영향이 없다.
+
 ## 문제 해결
 
 | 증상 | 원인과 조치 |

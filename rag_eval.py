@@ -20,7 +20,6 @@ import base64
 import json
 import random
 import re
-import statistics
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path

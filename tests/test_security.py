@@ -1,7 +1,6 @@
 """1단계 보안 하드닝: 인증, 경로·URL·엔드포인트 검증, BM25 직렬화."""
 from __future__ import annotations
 
-import json
 import pickle
 from pathlib import Path
 

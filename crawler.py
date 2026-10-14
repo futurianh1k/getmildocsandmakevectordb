@@ -5,11 +5,7 @@ import hashlib
 import json
 import mimetypes
 import re
-import shutil
-import time
-from dataclasses import asdict
 from datetime import datetime
-from email.message import Message
 from pathlib import Path
 from typing import Awaitable, Callable, Any
 from urllib.parse import unquote, urljoin, urlparse

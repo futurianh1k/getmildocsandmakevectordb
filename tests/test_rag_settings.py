@@ -9,7 +9,6 @@ from pydantic import ValidationError
 
 import ai_transport
 import app as app_mod
-import rag_answer
 import rag_settings
 from performance import UsageMetrics
 from rag_settings import RagSettings, RagSettingsStore

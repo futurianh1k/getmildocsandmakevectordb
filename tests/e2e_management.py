@@ -41,6 +41,16 @@ class Inference(BaseHTTPRequestHandler):
         self.wfile.write(body)
 
 
+def isolate_user_data(root: Path) -> None:
+    """계정·대화 기록·평가셋을 임시 폴더로 바꾼다. 실제 data/ 에 계정이 있으면 로그인을 요구받고, 질문이 실제 기록에 남는다."""
+    import accounts
+    import chat_history
+    import eval_cases
+    accounts.store = accounts.AccountStore(root / "users.db")
+    chat_history.store = chat_history.ChatHistoryStore(root / "chat-history.db")
+    eval_cases.store = eval_cases.EvalStore(root / "chat-history.db")
+
+
 def main():
     import os
     import app as application
@@ -54,6 +64,7 @@ def main():
     threading.Thread(target=inference.serve_forever, daemon=True).start()
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
+        isolate_user_data(root)
         (root / "static").symlink_to(PROJECT / "static", target_is_directory=True)
         (root / "build_vectordb.py").symlink_to(PROJECT / "build_vectordb.py")
         folder = root / "data/runs-recent/test-crawl"

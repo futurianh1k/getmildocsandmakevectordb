@@ -38,6 +38,16 @@ class Engine:
                "timing": {"search": 0.1, "generate": 0.2}}
 
 
+def isolate_user_data(root: Path) -> None:
+    """계정·대화 기록·평가셋을 임시 폴더로 바꾼다. 실제 data/ 에 계정이 있으면 로그인을 요구받고, 질문이 실제 기록에 남는다."""
+    import accounts
+    import chat_history
+    import eval_cases
+    accounts.store = accounts.AccountStore(root / "users.db")
+    chat_history.store = chat_history.ChatHistoryStore(root / "chat-history.db")
+    eval_cases.store = eval_cases.EvalStore(root / "chat-history.db")
+
+
 def main():
     import app as application
     import model_api
@@ -48,6 +58,7 @@ def main():
     shots = Path(sys.argv[1]) if len(sys.argv) > 1 else None
     with tempfile.TemporaryDirectory() as temporary:
         root = Path(temporary)
+        isolate_user_data(root)
         (root / "static").symlink_to(PROJECT / "static", target_is_directory=True)
         host = {"hostname": "fixture", "local_ai_allowed": False, "cpu": {"name": "fixture CPU", "physical_cores": 2, "logical_cores": 4, "utilization_percent": 1},
                 "memory": {"used_gib": 1, "total_gib": 8}, "disk": {"free_gib": 10}, "gpu": {"devices": [], "message": "fixture CPU; API inference"}}
