@@ -35,19 +35,24 @@ TREND_RE = re.compile(r"변해\s*왔|변화|추이|추세|역대|연도별|해�
 NOT_FOUND = "제공된 자료에서 확인할 수 없습니다."
 TYPE_KO = {"text": "본문", "table": "표", "figure": "도표"}
 
-SYSTEM_PROMPT = """너는 국방부 정책자료(국방백서 등)를 근거로 답하는 질의응답 도우미다.
+SYSTEM_PROMPT = """너는 국방부 정책자료(국방백서 등)를 근거로 답하는 질의응답 도우미다. 틀린 답보다 모른다는 답이 낫다.
 규칙:
-1. 아래 [근거]에 있는 내용만 사용한다. 근거에 없으면 번호 없이 "제공된 자료에서 확인할 수 없습니다."라고만 답하고 추측하지 않는다.
-2. 문장마다 근거 번호를 [1], [2]처럼 붙인다.
+1. 아래 [근거]에 있는 내용만 사용한다. 일반 상식·사전 지식·추측은 쓰지 않는다.
+   근거에 답이 없거나 무관한 요청이면 번호 없이 "제공된 자료에서 확인할 수 없습니다."라고만 답한다.
+   근거가 질문의 일부에만 답하면 확인되는 부분만 답하고 확인할 수 없는 부분을 밝힌다.
+2. 사실을 말하는 문장마다 근거 번호를 [1], [2]처럼 붙인다. 근거 번호를 붙일 수 없는 내용은 쓰지 않는다.
 3. 수치·날짜·고유명사는 근거에 적힌 그대로 쓴다. 표에 같은 항목의 값이 여러 열로 있으면(예: 본예산/추경예산) 열 이름과 함께 모두 제시한다.
    수치가 가리키는 대상도 근거 그대로 쓴다. 예: 근거가 '전차와 장갑차 6,900여 대'면 '전차 6,900여 대'로 바꾸지 않는다.
    질문한 대상의 수치가 어떤 연도 자료에 따로 없으면 그 연도는 빼거나 '해당 자료에 별도 수치 없음'이라고 쓴다.
+   근거에 없는 수치(증감률·합계·앞으로의 값)를 새로 계산하거나 추정하지 않는다.
 4. 근거끼리 내용이 다르면(예: 발간 연도가 다른 백서) 출처별로 나눠 제시한다. 여러 연도의 자료는 최신 자료부터 제시한다.
+   질문의 전제가 근거와 다르면 근거에 따라 바로잡는다.
 5. 도표 이미지가 함께 주어지면 직접 확인해 답한다.
    - 수치·명칭은 근거의 '(원본 글자)'가 가장 정확하다(PDF에서 그대로 뽑은 글자). 이미지의 작은 글씨보다 이것을 따른다.
    - 상하 관계·배치·분류는 이미지를 따른다. 도표 설명 문장과 이미지가 다르면 이미지가 맞다.
 6. 핵심 답을 먼저 1~2문장으로 쓰고, 필요하면 항목으로 덧붙인다. 군더더기 없이 간결하게.
-7. 같은 내용을 반복하지 않는다. '원본 글자', '근거', '도표 설명' 같은 내부 표현을 답변에 쓰지 않는다(출처는 [번호]로만 표시)."""
+7. 같은 내용을 반복하지 않는다. '원본 글자', '근거', '도표 설명' 같은 내부 표현을 답변에 쓰지 않는다(출처는 [번호]로만 표시).
+8. 전망·의견·정책 평가를 요청받으면 근거에 적힌 내용만 전하고 자기 의견을 덧붙이지 않는다."""
 
 
 BRIEF_FORMAT = "6. 핵심 답을 먼저 1~2문장으로 쓰고, 필요하면 항목으로 덧붙인다. 군더더기 없이 간결하게."
@@ -72,8 +77,7 @@ REPORT_FORMAT = """6. 답변은 아래 틀의 마크다운 보고서로 쓴다. 
    - 근거 번호는 그 내용이 있는 문장이나 표 칸의 끝에 붙인다. 번호만 따로 한 줄에 쓰지 않는다.
    - '참고 및 한계'에는 본문에 없던 새로운 사실을 쓰지 않는다. 쓸 내용이 없으면 이 절을 생략한다.
    - 단순한 사실 질문이면 제목, 핵심 요약, 짧은 본문 하나면 충분하다. 분량을 채우려고 근거 밖의 내용이나 일반 상식을 넣지 않는다.
-   - 근거의 글이 깨져 읽을 수 없으면 그 근거는 쓰지 않는다. 읽을 수 있는 근거가 질문에 답하기에 부족하면
-     확인되는 내용만 짧게 쓰고, 무엇을 확인하지 못했는지 '참고 및 한계'에 밝힌다."""
+   - 근거의 글이 깨져 읽을 수 없으면 그 근거는 쓰지 않는다. 확인하지 못한 부분은 '참고 및 한계'에 밝힌다."""
 assert BRIEF_FORMAT in SYSTEM_PROMPT
 STYLES = {"brief": SYSTEM_PROMPT, "report": SYSTEM_PROMPT.replace(BRIEF_FORMAT, REPORT_FORMAT)}
 
@@ -185,6 +189,29 @@ def weak_citations(answer: str, sources: list[dict]) -> list[dict]:
     return flagged
 
 
+LIMITS_HEADING_RE = re.compile(r"^#+\s*참고 및 한계")
+
+
+def uncited_sentences(answer: str, n_sources: int) -> list[str]:
+    """유효한 근거 번호가 없는 사실 문장. 제목·표·'확인할 수 없다'는 문장·'참고 및 한계' 절은 보지 않는다.
+    지시문은 번호를 붙일 수 없는 내용을 쓰지 말라고 하므로, 여기 걸린 문장은 근거 없이 쓴 것일 수 있다."""
+    flagged, in_limits = [], False
+    for line in answer.splitlines():
+        stripped = line.strip()
+        if stripped.startswith("#"):
+            in_limits = bool(LIMITS_HEADING_RE.match(stripped))
+            continue
+        if in_limits or not stripped or stripped.startswith("|") or "확인할 수 없" in stripped:
+            continue
+        if any(1 <= int(n) <= n_sources for n in re.findall(r"\[(\d+)\]", stripped)):
+            continue
+        claim = re.sub(r"\*\*[^*]+\*\*", " ", re.sub(r"\[\d+\]", "", stripped))       # '**핵심 요약**' 같은 머리말
+        claim = re.sub(r"[*_`>]+|^\s*(?:[-+]|\d+\.)\s+", " ", claim).strip()
+        if len(set(tokenize(claim))) >= MIN_CLAIM_TOKENS:
+            flagged.append(claim[:120])
+    return flagged
+
+
 def fit_context(texts: list[str], per_source: int) -> list[str]:
     """근거당 글자 수 상한으로 자르되, 짧은 근거가 남긴 몫은 잘릴 근거에 앞에서부터 나눠 준다(전체 분량은 그대로).
     표는 끝에서 잘리면 마지막 행(연도별 표라면 최신 연도)이 빠진다."""
@@ -264,6 +291,12 @@ class AnswerEngine:
             # 깨진 근거를 빼고도 k개가 남도록 조금 더 가져온다.
             hits = self.retriever.search(question, k=k + tuning.spare_hits, year=year, **search)
         t_search = time.time() - t0
+        # 가장 관련 높은 근거도 관련도가 낮으면 모델에 묻지 않는다(무관한 근거를 엮어 답을 지어내는 것을 막는다).
+        # 리랭커 점수(0~1)일 때만 판단한다. RRF 점수는 질문마다 크기가 달라 문턱을 둘 수 없다.
+        refusal = ""
+        if hits and tuning.min_relevance and all("rerank" in h for h in hits) \
+                and max(h["rerank"] for h in hits) < tuning.min_relevance:
+            hits, refusal = [], "low_relevance"
         # 글자가 깨진 근거는 모델에 주지 않는다(읽을 수 없는 근거에 번호를 달아 내용을 지어내는 것을 막는다).
         readable = [h for h in hits if not is_garbled(h["text"])]
         found, hits = len(hits), readable if trend else readable[:k]
@@ -280,7 +313,7 @@ class AnswerEngine:
                 "figure_id": h.get("figure_id", "") if img and Path(img).exists() else "",
                 "source_url": h.get("source_url", ""), "label": _source_label(n, h),
             })
-        prepared = {"question": question, "sources": sources, "trend": trend, "style": style,
+        prepared = {"question": question, "sources": sources, "trend": trend, "style": style, "refusal": refusal,
                     "unreadable_sources": unreadable, "t_search": t_search, "figs": [], "model": "", "messages": [], "route": None, "max_tokens": 0}
         if not sources:
             return prepared
@@ -316,7 +349,8 @@ class AnswerEngine:
 
     def _empty(self, p: dict) -> dict:
         return {"question": p["question"], "answer": NOT_FOUND, "sources": [], "cited": [], "model": "",
-                "used_images": [], "unverified": [], "weak_citations": [], "trend": p["trend"], "style": p["style"],
+                "used_images": [], "unverified": [], "weak_citations": [], "uncited": [], "refusal": p["refusal"], "withheld": "",
+                "trend": p["trend"], "style": p["style"],
                 "unreadable_sources": p["unreadable_sources"], "truncated": False,
                 "timing": {"search": round(p["t_search"], 2), "generate": 0.0}}
 
@@ -327,6 +361,10 @@ class AnswerEngine:
         if NOT_FOUND in text and len(re.sub(r"\[\d+\]", "", text).strip()) <= len(NOT_FOUND) + 5:
             text = NOT_FOUND  # "[2] 제공된 자료에서…"처럼 근거 번호가 붙어 나오는 경우 정리
         cited = sorted({int(x) for x in re.findall(r"\[(\d+)\]", text) if 1 <= int(x) <= len(sources)})
+        # 근거 번호가 하나도 없는 답은 근거 없이 쓴 것으로 보고 내보내지 않는다. 원문은 관리자가 검토하도록 남긴다.
+        refusal, withheld = "", ""
+        if text != NOT_FOUND and not cited:
+            refusal, withheld, text = "uncited", text, NOT_FOUND
         return {
             "question": p["question"], "answer": text, "sources": sources, "cited": cited, "model": p["model"],
             "used_images": [s["n"] for s in p["figs"]],
@@ -334,6 +372,8 @@ class AnswerEngine:
             "unverified": unverified_numbers(text, [f"{s['title']} {s['section_path']} {s['text']}" for s in sources])
             if text != NOT_FOUND else [],
             "weak_citations": weak_citations(text, sources) if text != NOT_FOUND else [],
+            "uncited": uncited_sentences(text, len(sources)) if text != NOT_FOUND else [],
+            "refusal": refusal, "withheld": withheld,
             "unreadable_sources": p["unreadable_sources"],
             "truncated": truncated, "max_tokens": p["max_tokens"],
             "trend": p["trend"], "style": p["style"],

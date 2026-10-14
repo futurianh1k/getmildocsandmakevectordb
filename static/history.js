@@ -20,6 +20,9 @@
     if (t.n_unverified) out.push(`확인 안 된 수치 ${t.n_unverified}`);
     if (t.n_weak) out.push(`약한 인용 ${t.n_weak}`);
     if (t.truncated) out.push('길이 상한에서 끊김');
+    if ((t.uncited || []).length) out.push(`근거 번호 없는 문장 ${t.uncited.length}`);
+    if (t.refusal === 'low_relevance') out.push('관련 근거가 없어 답하지 않음');
+    if (t.refusal === 'uncited') out.push('근거 번호 없는 답이라 보류함');
     if (t.rating === 1) out.push('검수: 좋은 답');
     if (t.rating === -1) out.push(t.corrected || t.corrected_answer ? '검수: 아쉬운 답(고친 답 있음)' : '검수: 아쉬운 답');
     // 질문한 사람의 평가는 관리자 검수와 따로 남는다. 검수 전이면 이것을 보고 고칠 답을 고른다.
@@ -89,6 +92,11 @@
       const notes = [...flags(t), ...(t.unverified || []).length ? [`근거에서 찾지 못한 수치: ${t.unverified.join(', ')}`] : []];
       if (notes.length) box.append(n('div', `확인 필요 — ${notes.join(' · ')}`, 'verifyWarn'));
       if (t.user_note) box.append(n('p', `질문자 의견: ${t.user_note}`, 'hint'));
+      if (t.withheld) {   // 근거 번호가 없어 사용자에게 보이지 않은 모델의 원래 답(검토용)
+        const held = n('details', null, 'withheld');
+        held.append(n('summary', '보류한 원래 답 보기'), n('pre', t.withheld));
+        box.append(held);
+      }
       box.append(window.feedbackWidget(t, saved => { Object.assign(t, saved); loadStats(); loadList(); }));
       // 평가셋: 이 질문과 답(고친 답이 있으면 그것)을 기준으로 두고, 설정을 바꾼 뒤 다시 물어 비교한다.
       const promote = n('button', t.eval_case_id ? '평가셋의 기준 답을 지금 것으로 갱신' : '평가셋에 추가', 'secondary');

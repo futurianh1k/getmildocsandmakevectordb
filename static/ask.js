@@ -231,12 +231,17 @@
   // 답변 아래의 '확인 필요' 안내. 오류 판정이 아니라 사람이 근거와 대조해 볼 지점이다.
   function renderWarnings(data) {
     const notes = [];
-    const unv = data.unverified || [], weak = data.weak_citations || [];
+    const unv = data.unverified || [], weak = data.weak_citations || [], uncited = data.uncited || [];
+    // 근거가 없어 답하지 않은 경우. 실시간으로 보이던 글이 사라진 이유를 알린다.
+    if (data.refusal === 'low_relevance') notes.push('질문과 관련된 근거를 찾지 못해 답하지 않았습니다. 국방 정책자료에 있는 내용인지, 다른 표현으로 물어보세요');
+    if (data.refusal === 'uncited') notes.push('모델의 답에 근거 번호가 하나도 없어(근거 없이 쓴 답일 수 있어) 보여 주지 않았습니다');
     if (data.truncated) notes.push(`답변이 길이 상한(${Number(data.max_tokens).toLocaleString()}토큰)에 닿아 중간에 끊겼습니다 — 관리자 설정 탭에서 답변 길이 상한을 늘릴 수 있습니다`);
     if (unv.length) notes.push(`근거 원문에서 그대로 찾지 못한 수치 — ${unv.join(', ')}`);
     if (weak.length) notes.push(`인용한 근거와 표현이 거의 겹치지 않는 문장 ${weak.length}개 — ` +
       weak.slice(0, 3).map(w => `"${w.text.slice(0, 40)}${w.text.length > 40 ? '…' : ''}" [${w.cited.join('][')}]`).join(', ') +
       (weak.length > 3 ? ' 등' : ''));
+    if (uncited.length) notes.push(`근거 번호가 없는 문장 ${uncited.length}개 — ` +
+      uncited.slice(0, 3).map(t => `"${t.slice(0, 40)}${t.length > 40 ? '…' : ''}"`).join(', ') + (uncited.length > 3 ? ' 등' : ''));
     if (data.unreadable_sources) notes.push(`글자가 깨져 읽을 수 없는 근거 ${data.unreadable_sources}건을 제외했습니다(해당 문서는 다시 처리해야 합니다)`);
     const box = $('verifyWarn');
     box.hidden = !notes.length;

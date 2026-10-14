@@ -85,7 +85,7 @@ def test_weak_citations_are_reported_in_the_result(monkeypatch):
 
 def test_report_prompt_tells_the_model_what_to_do_with_thin_evidence():
     report = rag_answer.system_prompt("report")
-    assert "읽을 수 없" in report and "부족하면" in report
+    assert "읽을 수 없" in report and "일부에만 답하면 확인되는 부분만 답하고" in report   # 부족한 근거는 1번 규칙이 다룬다
 
 
 def test_numbers_in_a_comma_separated_list_are_checked_without_the_comma():

@@ -26,7 +26,8 @@ STATUSES = ("answered", "not_found", "error")
 EXPORT_FORMATS = ("records", "training")
 SOURCE_FIELDS = ("n", "chunk_id", "title", "edition", "year", "page_start", "page_end", "section_path", "content_type",
                  "visual_type", "score", "text", "label", "source_url", "figure_id")
-RESULT_FIELDS = ("cited", "used_images", "unverified", "weak_citations", "unreadable_sources", "truncated", "trend", "timing")
+RESULT_FIELDS = ("cited", "used_images", "unverified", "weak_citations", "uncited", "refusal", "withheld", "unreadable_sources",
+                 "truncated", "trend", "timing")
 SUMMARY_COLUMNS = ("id", "created_at", "session_id", "question", "year", "style", "status", "model", "seconds",
                    "n_sources", "n_cited", "n_unverified", "n_weak", "truncated", "rating", "username", "user_id", "user_rating")
 FEEDBACK_COLUMNS = ("feedback_note", "corrected_answer", "feedback_at", "user_note", "user_feedback_at")
