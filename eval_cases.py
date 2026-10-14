@@ -183,23 +183,27 @@ class EvalStore:
         return [{"case_id": r["case_id"], **json.loads(r["record"])} for r in rows]
 
     @staticmethod
-    def _run(row: sqlite3.Row) -> dict:
+    def _run(row: sqlite3.Row, active: frozenset[str]) -> dict:
+        """active 는 행을 읽기 전에 떠 둔 진행 중 목록이다. 읽은 뒤에 보면, 그 사이 끝난 실행이
+        '진행 중인데 목록에 없다'로 보여 중단된 것으로 잘못 표시된다."""
         run = {**dict(row), "runtime": json.loads(row["runtime"]), "summary": json.loads(row["summary"])}
-        if run["status"] == "running" and run["id"] not in ACTIVE:
+        if run["status"] == "running" and run["id"] not in active:
             run["status"] = "interrupted"
         return run
 
     def runs(self) -> list[dict]:
+        active = frozenset(ACTIVE)
         with closing(self._connect()) as db:
-            return [self._run(r) for r in db.execute("SELECT * FROM eval_runs ORDER BY created_at DESC, rowid DESC")]
+            return [self._run(r, active) for r in db.execute("SELECT * FROM eval_runs ORDER BY created_at DESC, rowid DESC")]
 
     def run(self, run_id: str) -> dict | None:
+        active = frozenset(ACTIVE)
         with closing(self._connect()) as db:
             row = db.execute("SELECT * FROM eval_runs WHERE id = ?", (run_id,)).fetchone()
         if row is None:
             return None
         results = self._results(run_id)
-        return {**self._run(row), "done": len(results), "results": results}
+        return {**self._run(row, active), "done": len(results), "results": results}
 
     def delete_run(self, run_id: str) -> bool:
         with closing(self._connect()) as db, db:

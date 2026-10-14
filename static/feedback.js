@@ -20,6 +20,9 @@
     load.type = 'button';
     const tools = n('div', null, 'actions');
     tools.append(save, clear, load);
+    // 고친 답은 재학습의 정답이 되므로 관리자만 적는다(서버도 일반 유저의 고친 답은 받지 않는다).
+    const canCorrect = document.body.dataset.role === 'admin';
+    fixedLabel.hidden = load.hidden = !canCorrect;
     more.append(noteLabel, fixedLabel, tools);
     box.append(head, more);
 

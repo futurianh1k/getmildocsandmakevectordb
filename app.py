@@ -13,7 +13,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Literal
 
-from fastapi import FastAPI, HTTPException, Response
+from fastapi import FastAPI, HTTPException, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field, model_validator
@@ -35,7 +35,9 @@ DEFAULT_RUN_ROOT.mkdir(parents=True, exist_ok=True)
 csv.field_size_limit(2**31 - 1)
 
 logger = logging.getLogger(__name__)
-app = FastAPI(title="MND Policy Archive Builder", version="1.0.0")
+# API 문서도 /api 아래에 두어 로그인·역할 판정을 거치게 한다(관리자 전용).
+app = FastAPI(title="MND Policy Archive Builder", version="1.0.0", docs_url="/api/docs", redoc_url=None,
+              openapi_url="/api/openapi.json")
 app.middleware("http")(security.auth_middleware)
 app.mount("/static", StaticFiles(directory=BASE_DIR / "static"), name="static")
 from model_api import router as model_router
@@ -44,6 +46,8 @@ from history_api import router as history_router
 app.include_router(history_router)
 from eval_api import router as eval_router
 app.include_router(eval_router)
+from auth_api import router as auth_router
+app.include_router(auth_router)
 
 
 class StartRequest(BaseModel):
@@ -227,20 +231,6 @@ async def _run_job(job: Job):
 @app.get("/", response_class=HTMLResponse)
 async def index():
     return (BASE_DIR / "static" / "index.html").read_text(encoding="utf-8")
-
-
-class LoginRequest(BaseModel):
-    token: str = Field("", max_length=512)
-
-
-@app.post("/api/auth/login")
-async def login(req: LoginRequest, response: Response):
-    """토큰이 맞으면 HttpOnly 쿠키를 심어 <img>·다운로드 링크도 인증되게 한다."""
-    if security.configured_token():
-        if not security.token_matches(req.token):
-            raise HTTPException(401, "토큰이 올바르지 않습니다.")
-        response.set_cookie(security.COOKIE_NAME, req.token, httponly=True, samesite="strict", max_age=86400 * 7)
-    return {"ok": True, "auth_required": bool(security.configured_token())}
 
 
 @app.get("/health")
@@ -499,10 +489,14 @@ def _decorate(result: dict, runtime: dict) -> dict:
 ANSWER_FAILED = "답변 생성에 실패했습니다. 모델 서버 상태를 확인하세요."
 
 
-def _remember(req: AskRequest, runtime: dict, result: dict | None, error: str = "") -> str:
+def _asker(request: Request) -> dict:
+    return getattr(request.state, "principal", None) or {}
+
+
+def _remember(req: AskRequest, runtime: dict, result: dict | None, error: str = "", who: dict | None = None) -> str:
     """질문과 답을 대화 기록에 남긴다. 기록에 실패해도 답변은 그대로 나간다."""
     request = {"question": req.question.strip(), "year": req.year, "style": req.style, "k": req.k or runtime.get("k"),
-               "session_id": req.session_id}
+               "session_id": req.session_id, "username": (who or {}).get("username", ""), "user_id": (who or {}).get("id", "")}
     try:
         return chat_history.store.record(request, result, runtime, error)
     except Exception:
@@ -511,7 +505,8 @@ def _remember(req: AskRequest, runtime: dict, result: dict | None, error: str = 
 
 
 @app.post("/api/ask")
-async def ask(req: AskRequest):
+async def ask(req: AskRequest, request: Request):
+    who = _asker(request)
     try:
         engine, runtime = await asyncio.to_thread(_ask_runtime, req.style)
     except HTTPException:
@@ -520,19 +515,19 @@ async def ask(req: AskRequest):
         raise HTTPException(400, str(e)) from e
     except Exception:
         logger.exception("질의응답 준비 실패")
-        await asyncio.to_thread(_remember, req, {}, None, ANSWER_FAILED)
+        await asyncio.to_thread(_remember, req, {}, None, ANSWER_FAILED, who)
         raise HTTPException(502, ANSWER_FAILED)
     try:
         res = await asyncio.to_thread(engine.answer, req.question.strip(), req.k or runtime["k"], req.year, True, runtime, req.style)
     except ValueError as e:
-        await asyncio.to_thread(_remember, req, runtime, None, str(e))
+        await asyncio.to_thread(_remember, req, runtime, None, str(e), who)
         raise HTTPException(400, str(e)) from e
     except Exception:
         logger.exception("질의응답 처리 실패")
-        await asyncio.to_thread(_remember, req, runtime, None, ANSWER_FAILED)
+        await asyncio.to_thread(_remember, req, runtime, None, ANSWER_FAILED, who)
         raise HTTPException(502, ANSWER_FAILED)
     res = _decorate(res, runtime)
-    return {**res, "history_id": await asyncio.to_thread(_remember, req, runtime, res)}
+    return {**res, "history_id": await asyncio.to_thread(_remember, req, runtime, res, "", who)}
 
 
 def _sse(event: str, data: dict) -> str:
@@ -540,8 +535,9 @@ def _sse(event: str, data: dict) -> str:
 
 
 @app.post("/api/ask/stream")
-async def ask_stream(req: AskRequest):
+async def ask_stream(req: AskRequest, request: Request):
     """답변을 생성되는 대로 보낸다(Server-Sent Events): sources → delta… → done, 실패하면 error."""
+    who = _asker(request)
     try:
         engine, runtime = await asyncio.to_thread(_ask_runtime, req.style)
     except HTTPException:
@@ -557,14 +553,14 @@ async def ask_stream(req: AskRequest):
                 if name in {"sources", "done"}:
                     body = _decorate(body, runtime)
                 if name == "done":
-                    body = {**body, "history_id": _remember(req, runtime, body)}
+                    body = {**body, "history_id": _remember(req, runtime, body, "", who)}
                 yield _sse(name, body)
         except ValueError as e:
-            _remember(req, runtime, None, str(e))
+            _remember(req, runtime, None, str(e), who)
             yield _sse("error", {"detail": str(e)})
         except Exception:
             logger.exception("질의응답 처리 실패")
-            _remember(req, runtime, None, ANSWER_FAILED)
+            _remember(req, runtime, None, ANSWER_FAILED, who)
             yield _sse("error", {"detail": ANSWER_FAILED})
 
     return StreamingResponse(events(), media_type="text/event-stream",
@@ -623,7 +619,7 @@ async def figure_image(figure_id: str):
 
 
 @app.get("/api/rag/status")
-async def rag_status():
+async def rag_status(request: Request):
     from model_control import control
     try:
         route = await asyncio.to_thread(control.route, "embedding", require_ready=False)
@@ -637,15 +633,16 @@ async def rag_status():
     stats = json.loads(stats_path.read_text(encoding="utf-8")) if stats_path.exists() else {}
     titles = dataset.get("titles") or sorted({f["title"] for f in stats.get("files", [])})
     years = sorted({int(y) for t in titles for y in re.findall(r"(19[5-9]\d|20[0-4]\d)", t)}, reverse=True)
-    return {
+    status = {
         "index_ready": database["ready"],
         "engine_loaded": database.get("path") in _managed_engines,
-        "database": database,
         "documents": titles,
         "years": years,
         "chunks": database.get("points", 0),
         "figure_chunks": stats.get("figure_chunks", 0),
     }
+    # 색인 경로·데이터셋 내역은 운영 정보다. 질의응답만 쓰는 계정에는 주지 않는다.
+    return {**status, "database": database} if _asker(request).get("role") == "admin" else status
 
 
 if __name__ == "__main__":

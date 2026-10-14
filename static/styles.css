@@ -63,4 +63,11 @@ button.link{background:none;color:#1f5eff;padding:0;font-weight:600;font-size:12
 .feedback button.chosen{background:#1f5eff;color:white;border-color:#1f5eff}.feedbackMore{display:grid;gap:10px;margin-top:12px}.feedbackMore textarea,.feedbackMore input{width:100%}
 .evalResult{border:1px solid #e5e7eb;border-radius:10px;padding:12px 14px;margin:8px 0;background:#fbfcfd}.evalResult summary{cursor:pointer}.evalResult summary b{margin-left:8px;font-size:14px}.evalResult summary .hint{margin:6px 0 0}
 .evalResult[open]{background:white}.evalResult .ocrComparison{margin-top:14px}.jobRow.open{border-color:#b9cbff;background:#f7f9ff}
+/* 로그인과 역할: 역할을 확인하기 전과 일반 유저에게는 관리자 화면을 보이지 않는다(권한 판정은 서버가 한다) */
+body:not([data-role="admin"]) [data-admin]{display:none!important}
+body[data-role="user"] .tabPanel:not(#tab-ask){display:none!important}body[data-role="user"] #tab-ask{display:block!important}
+.loginOverlay{position:fixed;inset:0;z-index:50;display:grid;place-items:center;background:#f4f6f8;padding:16px}
+.loginBox{width:min(380px,100%);background:white;border:1px solid #e5e7eb;border-radius:14px;padding:26px;box-shadow:0 10px 30px rgba(16,24,40,.08)}
+.loginBox h2{margin:0 0 16px}.loginBox label{display:block;margin:0 0 12px}.loginBox input{width:100%}.loginBox button[type=submit]{margin-top:6px}
+dialog.loginBox::backdrop{background:rgba(16,24,40,.45)}.accountBar{display:flex;gap:14px;align-items:center;justify-content:flex-end;font-size:13px;color:#475467;margin-top:10px}
 

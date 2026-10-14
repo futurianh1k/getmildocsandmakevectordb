@@ -5,7 +5,7 @@ import asyncio
 from datetime import datetime
 from typing import Literal
 
-from fastapi import APIRouter, HTTPException, Query
+from fastapi import APIRouter, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 
@@ -50,8 +50,17 @@ class Feedback(BaseModel):
 
 
 @router.put("/api/history/{turn_id}/feedback")
-async def save_feedback(turn_id: str, req: Feedback):
+async def save_feedback(turn_id: str, req: Feedback, request: Request):
+    who = getattr(request.state, "principal", None) or {}
     rating = chat_history.RATINGS[req.rating] if req.rating else None
+    if who.get("role") != "admin":   # 일반 유저는 자기가 받은 답만 평가한다. 남의 기록은 있는지도 알려 주지 않는다.
+        turn = await asyncio.to_thread(chat_history.store.get, turn_id)
+        if turn is None or not who.get("id") or turn["user_id"] != who["id"]:
+            raise HTTPException(404, "기록이 없습니다.")
+        # 고친 답은 재학습의 정답이 되므로 관리자만 적는다. 유저는 평가를 남기든 지우든 고친 답을 건드리지 못한다.
+        if not await asyncio.to_thread(chat_history.store.rate, turn_id, rating, req.note):
+            raise HTTPException(404, "기록이 없습니다.")
+        return {"id": turn_id, "rating": rating}
     if not await asyncio.to_thread(chat_history.store.feedback, turn_id, rating, req.note, req.corrected_answer):
         raise HTTPException(404, "기록이 없습니다.")
     return await get_history(turn_id)

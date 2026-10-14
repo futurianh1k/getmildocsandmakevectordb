@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 ROOT = Path(__file__).resolve().parent
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 4
 RATINGS = {"up": 1, "down": -1}
 STATUSES = ("answered", "not_found", "error")
 EXPORT_FORMATS = ("records", "training")
@@ -26,7 +26,7 @@ SOURCE_FIELDS = ("n", "chunk_id", "title", "edition", "year", "page_start", "pag
                  "visual_type", "score", "text", "label", "source_url", "figure_id")
 RESULT_FIELDS = ("cited", "used_images", "unverified", "weak_citations", "unreadable_sources", "truncated", "trend", "timing")
 SUMMARY_COLUMNS = ("id", "created_at", "session_id", "question", "year", "style", "status", "model", "seconds",
-                   "n_sources", "n_cited", "n_unverified", "n_weak", "truncated", "rating")
+                   "n_sources", "n_cited", "n_unverified", "n_weak", "truncated", "rating", "username", "user_id")
 FEEDBACK_COLUMNS = ("feedback_note", "corrected_answer", "feedback_at")
 SCHEMA_V1 = """
 CREATE TABLE IF NOT EXISTS turns (
@@ -53,7 +53,11 @@ CREATE INDEX IF NOT EXISTS turns_session ON turns (session_id);
 # 2: 사람의 평가. rating 은 1(좋은 답) / -1(아쉬운 답) / NULL(평가 없음).
 MIGRATIONS = {2: ("ALTER TABLE turns ADD COLUMN rating INTEGER", "ALTER TABLE turns ADD COLUMN feedback_note TEXT NOT NULL DEFAULT ''",
                   "ALTER TABLE turns ADD COLUMN corrected_answer TEXT NOT NULL DEFAULT ''",
-                  "ALTER TABLE turns ADD COLUMN feedback_at TEXT NOT NULL DEFAULT ''")}
+                  "ALTER TABLE turns ADD COLUMN feedback_at TEXT NOT NULL DEFAULT ''"),
+              # 3: 질문한 계정(로그인을 쓰지 않는 설치에서는 빈 값)
+              3: ("ALTER TABLE turns ADD COLUMN username TEXT NOT NULL DEFAULT ''",),
+              # 4: 계정 id. 이름은 지운 뒤 다시 만들 수 있어 소유자 확인에는 id 를 쓴다.
+              4: ("ALTER TABLE turns ADD COLUMN user_id TEXT NOT NULL DEFAULT ''",)}
 
 
 def enabled() -> bool:
@@ -118,10 +122,10 @@ class ChatHistoryStore:
                request["question"], request.get("year"), request.get("style") or "", status, result.get("answer") or "",
                result.get("model") or "", seconds, len(sources), len(result.get("cited") or []),
                len(result.get("unverified") or []), len(result.get("weak_citations") or []), int(bool(result.get("truncated"))),
-               json.dumps(detail, ensure_ascii=False))
+               json.dumps(detail, ensure_ascii=False), request.get("username") or "", request.get("user_id") or "")
         with closing(self._connect()) as db, db:
             db.execute("INSERT INTO turns (id, created_at, session_id, question, year, style, status, answer, model, seconds, "
-                       f"n_sources, n_cited, n_unverified, n_weak, truncated, record) VALUES ({', '.join('?' * len(row))})", row)
+                       f"n_sources, n_cited, n_unverified, n_weak, truncated, record, username, user_id) VALUES ({', '.join('?' * len(row))})", row)
         return turn_id
 
     def feedback(self, turn_id: str, rating: int | None, note: str = "", corrected_answer: str = "") -> bool:
@@ -133,6 +137,13 @@ class ChatHistoryStore:
         with closing(self._connect()) as db, db:
             return db.execute("UPDATE turns SET rating = ?, feedback_note = ?, corrected_answer = ?, feedback_at = ? WHERE id = ?",
                               (*values, turn_id)).rowcount > 0
+
+    def rate(self, turn_id: str, rating: int | None, note: str = "") -> bool:
+        """질문한 사람의 평가(좋은 답/아쉬운 답과 사유)만 바꾼다. 관리자가 적은 고친 답은 건드리지 않는다."""
+        stamp = "" if rating is None else datetime.now(timezone.utc).isoformat(timespec="seconds")
+        with closing(self._connect()) as db, db:
+            return db.execute("UPDATE turns SET rating = ?, feedback_note = ?, feedback_at = ? WHERE id = ?",
+                              (rating, "" if rating is None else note.strip(), stamp, turn_id)).rowcount > 0
 
     @staticmethod
     def _full(row: sqlite3.Row) -> dict:

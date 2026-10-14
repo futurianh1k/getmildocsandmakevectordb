@@ -9,6 +9,7 @@ Windows 개발 이후 로컬 Linux의 2×RTX 4090에서 OCR 비교와 14B LLM·8
 |---|---|
 | [running.md](running.md) | **서버 실행 방법**: 시작·중지·상태·로그, 포트, 다른 기기 접속, 문제 해결 |
 | [work-log-20261011.md](work-log-20261011.md) | 2026-10-11 기준 누적 작업, 현재 장비·모델·데이터·웹 상태, 검증과 남은 작업 |
+| [accounts.md](accounts.md) | 로그인과 회원 관리: 첫 관리자 만들기, 역할별 권한, 세션, 접속 토큰과의 관계 |
 | [chat-history.md](chat-history.md) | 대화 기록 보존, 답변 평가, 평가셋 재실행: 남기는 항목, 화면, API, 재학습용 내보내기 |
 | [architecture.md](architecture.md) | 전체 구조, 파일별 역할, 데이터 흐름, 사용 모델, 설계 결정과 근거 |
 | [status-and-results.md](status-and-results.md) | 2026-10-09 이전 파이프라인·2022 백서 평가 기록과 알려진 한계 |

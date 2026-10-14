@@ -47,7 +47,7 @@
         const row = n('button', null, 'turnRow' + (t.id === openId ? ' open' : ''));
         row.type = 'button';
         row.append(n('b', t.question), n('span', STATUS[t.status] || t.status, `badge ${t.status}`));
-        const facts = [time(t.created_at), (t.model || '').split('/').pop(), t.seconds != null ? `${t.seconds}초` : '',
+        const facts = [time(t.created_at), t.username, (t.model || '').split('/').pop(), t.seconds != null ? `${t.seconds}초` : '',
                        t.n_sources ? `근거 ${t.n_sources}개 중 ${t.n_cited}개 인용` : '', ...flags(t)].filter(Boolean);
         row.append(n('p', facts.join(' · '), 'hint'));
         row.onclick = () => openTurn(t.id);
@@ -75,7 +75,7 @@
       };
       head.append(n('h2', '기록 상세'), remove);
       const r = t.runtime || {};
-      const facts = [time(t.created_at), STATUS[t.status] || t.status, t.style === 'brief' ? '간결' : '보고서', t.year ? `${t.year}년판 지정` : '',
+      const facts = [time(t.created_at), t.username && `질문한 계정 ${t.username}`, STATUS[t.status] || t.status, t.style === 'brief' ? '간결' : '보고서', t.year ? `${t.year}년판 지정` : '',
                      r.chat_model && `답변 ${r.chat_model}`, r.embedding_model && `임베딩 ${r.embedding_model}`, r.reranker && `리랭커 ${r.reranker}`,
                      r.database && `DB ${r.database.split('/').pop()}`, t.timing && `검색 ${t.timing.search}초 · 생성 ${t.timing.generate}초`,
                      t.session_id && `묶음 ${t.session_id.slice(0, 8)}`].filter(Boolean);
