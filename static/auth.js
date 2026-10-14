@@ -107,5 +107,7 @@
     const active = document.querySelector('.tab.active');
     if (me.user && me.user.role !== 'admin' && active && active.hasAttribute('data-admin')) document.querySelector('[data-tab="ask"]').click();
     if (me.user) accountBar(me.user);
+    // 역할을 확인했다. 관리자 화면 부품(운영 상태의 경보 띠 등)이 이것을 듣고 관리자 API 를 부른다.
+    document.dispatchEvent(new CustomEvent('auth-ready', {detail: {role: document.body.dataset.role, mode: me.mode}}));
   })();
 })();

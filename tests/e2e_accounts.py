@@ -97,7 +97,7 @@ def main():
             page.fill("#loginOverlay [name=password]", ADMIN_PASSWORD)
             page.click("#loginOverlay button[type=submit]")
             page.wait_for_selector(".accountBar")
-            assert "admin · 관리자" in page.inner_text(".accountBar") and page.locator(".tab:visible").count() == 10
+            assert "admin · 관리자" in page.inner_text(".accountBar") and page.locator(".tab:visible").count() == 11
 
             # 3. 관리자가 일반 유저를 만든다.
             page.click('[data-tab="users"]')
@@ -116,7 +116,7 @@ def main():
             user.wait_for_selector(".accountBar")
             assert "soldier1 · 일반" in user.inner_text(".accountBar")
             assert [t.inner_text() for t in user.locator(".tab:visible").all()] == ["질의응답", "내 기록"]
-            assert user.is_visible("#tab-ask") and not user.is_visible("#tab-history") and not user.is_visible("#hardwareStrip")
+            assert user.is_visible("#tab-ask") and not user.is_visible("#tab-history") and not user.is_visible("#hardwareStrip") and not user.is_visible("#opsBanner")
             user.fill("#question", "북한 특수작전군 병력 규모는?")
             user.click("#askBtn")
             user.wait_for_selector("#answerFeedback .feedback")

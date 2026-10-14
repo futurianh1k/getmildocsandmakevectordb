@@ -10,6 +10,7 @@
 #   재부팅 뒤에도 뜨려면 linger 가 켜져 있어야 한다: loginctl enable-linger $USER
 # - 리랭커 서비스는 장비·모델 탭에서 로컬 리랭커를 골랐을 때만 켠다. 고른 것을 바꿨으면 install 을 다시 실행한다.
 # - 백업: 매일 03:00 작은 상태(계정·대화 기록·설정), 매주 일요일 03:30 원본 문서·데이터셋·벡터DB(scripts/backup.py).
+# - 운영 감시: 5분마다 점검해 경보를 남긴다(monitoring.py). 관리자 화면의 '운영 상태' 탭에 보인다.
 #
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
@@ -70,6 +71,32 @@ WantedBy=timers.target
 EOF
 }
 
+monitor_units() {
+  cat >"$UNIT_DIR/mnd-rag-monitor.service" <<EOF
+[Unit]
+Description=MND RAG 운영 점검
+
+[Service]
+Type=oneshot
+WorkingDirectory=$ROOT
+ExecStart=$PY $ROOT/monitoring.py check
+Nice=10
+TimeoutStartSec=120
+EOF
+  cat >"$UNIT_DIR/mnd-rag-monitor.timer" <<EOF
+[Unit]
+Description=MND RAG 운영 점검 일정 (5분마다)
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target
+EOF
+}
+
 install() {
   command -v systemctl >/dev/null || die "systemctl 이 없다."
   systemctl --user show-environment >/dev/null 2>&1 || die "systemd 사용자 세션에 닿지 않는다. 로그인 셸에서 실행한다."
@@ -81,6 +108,7 @@ install() {
   server_unit web "${models% }" >"$UNIT_DIR/mnd-rag-web.service"
   backup_units state "*-*-* 03:00:00"
   backup_units archive "Sun *-*-* 03:30:00"
+  monitor_units
   systemctl --user daemon-reload
   for name in text vision rerank web; do
     if [[ " ${names[*]} " == *" $name "* ]]; then
@@ -93,6 +121,8 @@ install() {
   done
   systemctl --user enable --quiet --now mnd-rag-backup-state.timer mnd-rag-backup-archive.timer
   echo "켬: 백업 타이머 (매일 03:00 상태, 매주 일 03:30 원본·데이터셋·벡터DB)"
+  systemctl --user enable --quiet --now mnd-rag-monitor.timer
+  echo "켬: 운영 점검 타이머 (5분마다)"
   [[ $(loginctl show-user "$(id -un)" -p Linger --value 2>/dev/null) == yes ]] \
     || echo "주의: linger 가 꺼져 있어 재부팅 뒤에는 로그인해야 뜬다. 관리자에게 'loginctl enable-linger $(id -un)' 를 요청한다."
   echo
@@ -104,7 +134,7 @@ uninstall() {
   for name in web rerank vision text; do
     systemctl --user disable --now --quiet "mnd-rag-$name.service" 2>/dev/null || true
   done
-  systemctl --user disable --now --quiet mnd-rag-backup-state.timer mnd-rag-backup-archive.timer 2>/dev/null || true
+  systemctl --user disable --now --quiet mnd-rag-backup-state.timer mnd-rag-backup-archive.timer mnd-rag-monitor.timer 2>/dev/null || true
   rm -f "$UNIT_DIR"/mnd-rag-*.service "$UNIT_DIR"/mnd-rag-*.timer
   systemctl --user daemon-reload
   echo "systemd 서비스를 지웠다. 서버는 ./scripts/server.sh start 로 직접 띄운다. 백업 파일은 그대로 있다."

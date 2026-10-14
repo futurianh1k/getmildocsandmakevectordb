@@ -10,6 +10,7 @@
 | linger | 켜짐(`loginctl show-user lukus -p Linger`). 꺼져 있으면 재부팅 뒤 로그인해야 서비스가 뜬다 |
 | Cloudflare 터널 | 시스템 서비스 `cloudflared`(root 관리). `127.0.0.1:8000`으로 보낸다 |
 | 백업 | `~/backups/mnd-rag`. 매일 03:00 상태, 매주 일요일 03:30 원본·데이터셋·벡터DB |
+| 운영 감시 | `mnd-rag-monitor.timer`가 5분마다 점검한다. 경보는 관리자 화면의 띠와 '운영 상태' 탭([monitoring.md](monitoring.md)) |
 | 디스크 | `/` 사용률 86%(남은 공간 10GB), `/home` 53%. 데이터와 백업은 모두 `/home`(같은 디스크) |
 
 ## 서비스

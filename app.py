@@ -59,6 +59,8 @@ from auth_api import router as auth_router
 app.include_router(auth_router)
 import ask_api
 app.include_router(ask_api.router)
+from monitoring_api import router as monitoring_router
+app.include_router(monitoring_router)
 
 
 class StartRequest(BaseModel):

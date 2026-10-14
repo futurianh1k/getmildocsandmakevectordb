@@ -13,6 +13,7 @@
     <p>국방부 정책자료를 수집하고, 본문과 부록을 합친 전체 원문·표·도표를 근거로 질문에 답한다.</p>
     <div class="hardwareStrip" id="hardwareStrip" data-admin aria-live="polite">서버 장비 확인 중…</div>
   </header>
+  <div id="opsBanner" class="opsBanner" role="alert" hidden></div>
 
   <nav class="tabs" role="tablist">
     <button class="tab active" data-tab="ask" role="tab" aria-selected="true">질의응답</button>
@@ -25,6 +26,7 @@
     <button class="tab" data-admin data-tab="vector" role="tab" aria-selected="false">VectorDB 관리</button>
     <button class="tab" data-admin data-tab="admin" role="tab" aria-selected="false">관리자 설정</button>
     <button class="tab" data-admin data-tab="users" role="tab" aria-selected="false">회원 관리</button>
+    <button class="tab" data-admin data-tab="ops" role="tab" aria-selected="false">운영 상태</button>
   </nav>
 
   <div id="tab-ask" class="tabPanel">
@@ -271,6 +273,28 @@
       <p class="hint">토큰 수는 글자 수로 어림한 값이라 실제와 10~20% 다를 수 있습니다. 답변 모델과 리랭커는 장비·모델 탭에서 고릅니다.</p>
     </section>
   </div>
+  <div id="tab-ops" class="tabPanel" hidden>
+    <section class="card">
+      <div class="sectionHead"><h2>운영 상태</h2><button id="opsCheckNow" class="secondary">지금 점검</button></div>
+      <p class="hint" id="opsChecked">불러오는 중…</p>
+      <ul id="opsAlerts" class="opsAlerts"></ul>
+      <div id="opsTiles" class="opsTiles"></div>
+    </section>
+    <section class="card">
+      <h2>서비스</h2>
+      <table class="opsTable"><thead><tr><th>서비스</th><th>상태</th><th>재시작 횟수</th></tr></thead><tbody id="opsServices"></tbody></table>
+    </section>
+    <section class="card">
+      <h2>날짜별 추세 (최근 7일)</h2>
+      <div class="opsScroll"><table class="opsTable"><thead><tr><th>날짜</th><th>질문</th><th>실패</th><th>자료 없음</th><th>근거 없는 답 보류</th>
+        <th>확인 안 된 수치</th><th>아쉬운 답</th><th>응답 p95</th><th>디스크 / 최고</th></tr></thead><tbody id="opsDaily"></tbody></table></div>
+    </section>
+    <section class="card">
+      <h2>경보 기록</h2>
+      <p class="hint">경보가 생기고 풀린 기록입니다(최신순). 외부로는 보내지 않습니다.</p>
+      <ul id="opsHistory" class="opsHistory"></ul>
+    </section>
+  </div>
   <div id="tab-users" class="tabPanel" hidden>
     <section class="card">
       <h2>회원 관리</h2>
@@ -305,5 +329,6 @@
 <script src="/static/users.js"></script>
 <script src="/static/mine.js"></script>
 <script src="/static/candidates.js"></script>
+<script src="/static/monitoring.js"></script>
 </body>
 </html>

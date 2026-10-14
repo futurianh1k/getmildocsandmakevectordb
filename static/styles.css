@@ -71,6 +71,16 @@ body[data-role="user"] .tabPanel:not(#tab-ask):not(#tab-mine){display:none!impor
 /* 내 기록은 계정으로 로그인했을 때만 있다(계정 없는 설치·접속 토큰에는 '나'가 없다) */
 body:not([data-auth-mode="accounts"]) [data-account]{display:none!important}
 .candidate input,.candidate textarea{width:100%}.candidate label{margin:6px 0}.candidateEvidence{margin:6px 0}.candidateEvidence summary{cursor:pointer;font-size:13px;color:#475467}
+/* 운영 상태: 상태 색(정상·주의·위험)은 기호·글자와 함께 쓴다 */
+.opsBanner[hidden]{display:none}
+.opsBanner{display:flex;gap:10px;align-items:center;margin:0 0 12px;padding:10px 14px;border-radius:10px;border:1px solid;font-size:14px}
+.opsBanner.critical{background:#fdf0f0;border-color:#d03b3b;color:#7a1f1f}.opsBanner.warning{background:#fff8e8;border-color:#fab219;color:#6b4a00}
+.opsAlerts,.opsHistory{list-style:none;padding:0;margin:10px 0}.opsAlert{padding:8px 12px;border-left:4px solid #c8ccd2;margin:6px 0;background:#fbfcfd;border-radius:6px}
+.opsAlert.critical{border-left-color:#d03b3b}.opsAlert.warning{border-left-color:#fab219}.opsAlert.ok{border-left-color:#0ca30c}
+.opsTiles{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:10px;margin-top:12px}
+.opsTile{display:flex;flex-direction:column;gap:2px;padding:10px 12px;border:1px solid #e5e7eb;border-radius:10px;background:#fff}.opsTile b{font-size:20px;font-weight:600}.opsTile .hint{margin:0}
+.opsTable{width:100%;border-collapse:collapse;font-size:13px}.opsTable th,.opsTable td{padding:6px 8px;border-bottom:1px solid #eef0f3;text-align:left;white-space:nowrap}
+.opsTable td{font-variant-numeric:tabular-nums}.opsScroll{overflow-x:auto}.opsHistory li{font-size:13px;padding:4px 0;border-bottom:1px solid #f1f2f4}
 .withheld{margin:10px 0}.withheld summary{cursor:pointer;font-size:13px;color:#475467}.withheld pre{white-space:pre-wrap;background:#fbfcfd;border:1px solid #e5e7eb;border-radius:8px;padding:10px;font-size:13px}
 .auditRow{display:grid;grid-template-columns:minmax(0,175px) 1fr;gap:4px 12px;padding:8px 0;border-bottom:1px solid #eef0f3;font-size:13px}.auditRow .hint{margin:0}
 .auditRow.failed b{color:#b42318}
