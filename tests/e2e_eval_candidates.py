@@ -104,9 +104,25 @@ def main():
             assert question not in page.inner_text("#evalCases")
             shot("2-reviewed")
 
+            # 4. 1차 검토 권장이 있으면 이유가 보이고, 확인한 뒤 한 번에 처리할 수 있다.
+            pending = eval_candidates.store.items("pending")
+            eval_candidates.store.suggest(pending[0]["id"], "approve", "[1차 검토] 자료에 답이 없음을 확인")
+            eval_candidates.store.suggest(pending[1]["id"], "reject", "[1차 검토] 자료에 실제로 있음")
+            page.click('[data-tab="ask"]')
+            page.click('[data-tab="eval"]')
+            page.wait_for_selector("#applySuggestions:not([hidden])")
+            assert "(2개)" in page.inner_text("#applySuggestions")
+            assert "1차 검토: 승인 권장 — [1차 검토] 자료에 답이 없음을 확인" in page.inner_text("#candidateList")
+            page.on("dialog", lambda dialog: dialog.accept())
+            page.click("#applySuggestions")
+            page.wait_for_function("document.getElementById('candidateMessage').textContent.includes('2개를 처리')")
+            assert f"검토 대기 {total - 4}개 · 승인 2개 · 버림 2개" in page.inner_text("#candidateCounts")
+
             cases = eval_cases.store.cases()
+            assert [(c["question"], c["expect"]) for c in cases] == [("2026년 병장 월 봉급은?", "answer"), (pending[0]["question"], "refuse")]
+            cases = cases[:1]
             assert [(c["question"], c["expect"], c["kind"]) for c in cases] == [("2026년 병장 월 봉급은?", "answer", "text")]
-            assert eval_candidates.store.items("rejected")[0]["note"] == "검토 테스트"
+            assert {c["note"] for c in eval_candidates.store.items("rejected")} == {"검토 테스트", "[1차 검토] 자료에 실제로 있음"}
             assert not errors, errors
             browser.close()
         server.should_exit = True

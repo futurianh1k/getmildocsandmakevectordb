@@ -27,9 +27,13 @@
     const item = n('div', null, 'jobRow candidate');
     const expect = c.expect === 'refuse' ? '답하지 않아야 함' : '답해야 함';
     item.append(n('p', `${KIND[c.kind] || c.kind} · ${expect} · 만든 곳 ${c.generator}`, 'hint'));
+    // 1차 검토(사람이 확정하기 전의 권장). 확정은 아래 승인·버리기 단추나 '1차 검토대로 처리'로 한다.
+    if (c.suggestion) item.append(n('p', `1차 검토: ${c.suggestion === 'approve' ? '승인 권장' : '버림 권장'} — ${c.suggestion_note}`,
+                                    `candidateSuggestion ${c.suggestion}`));
     const q = n('input'); q.value = c.question; q.maxLength = 500;
     const a = n('textarea'); a.value = c.answer; a.rows = c.expect === 'refuse' ? 1 : 3; a.maxLength = 20000;
     const note = n('input'); note.maxLength = 2000; note.placeholder = '버리는 이유나 메모 (선택)';
+    if (c.suggestion === 'reject') note.value = c.suggestion_note;
     const ql = n('label', '질문'), al = n('label', '정답 (근거와 대조해 고친 뒤 승인)'), nl = n('label', '메모');
     ql.append(q); al.append(a); nl.append(note);
     const ok = n('button', '승인'), no = n('button', '버리기', 'secondary'), actions = n('div', null, 'actions');
@@ -66,9 +70,31 @@
     return data;
   }
 
+  // 1차 검토 권장을 사람이 확인한 뒤 한 번에 처리한다. 처리한 사람은 지금 로그인한 관리자로 남는다.
+  async function applySuggestions(items) {
+    const todo = items.filter(c => c.suggestion);
+    const approve = todo.filter(c => c.suggestion === 'approve').length;
+    if (!todo.length || !window.confirm(`1차 검토대로 처리할까요? 승인 ${approve}개 · 버림 ${todo.length - approve}개. 각 후보의 질문·정답·이유를 확인했을 때만 누르세요.`)) return;
+    let done = 0;
+    for (const c of todo) {
+      try {
+        await api(`/api/eval/candidates/${c.id}`, 'PUT', {action: c.suggestion, question: c.question, answer: c.answer,
+                                                         note: c.suggestion === 'reject' ? c.suggestion_note : `1차 검토: ${c.suggestion_note}`});
+        done += 1;
+      } catch (e) { say(`${c.question.slice(0, 30)}: ${e.message}`, true); }
+    }
+    say(`1차 검토대로 ${done}개를 처리했습니다.`);
+    if (window.reloadEvalCases) window.reloadEvalCases();
+    await load();
+  }
+
   async function load() {
     try {
       const data = await counts();
+      const suggested = data.items.filter(c => c.suggestion).length;
+      el('applySuggestions').hidden = !suggested;
+      el('applySuggestions').textContent = `1차 검토대로 처리 (${suggested}개)`;
+      el('applySuggestions').onclick = () => applySuggestions(data.items);
       el('candidateList').replaceChildren(...data.items.slice(0, 20).map(row));
       if (data.items.length > 20) el('candidateList').append(n('p', `나머지 ${data.items.length - 20}개는 이것을 검토한 뒤 보입니다.`, 'hint'));
       clearTimeout(timer);

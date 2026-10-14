@@ -149,3 +149,27 @@ def test_generation_reports_why_it_cannot_start(stub, monkeypatch):  # noqa: F81
     monkeypatch.setattr(eval_candidates, "local_generator", refuse)
     r = client.post("/api/eval/candidates/generate", json={"n": 5})
     assert r.status_code == 400 and "로컬" in r.json()["detail"] and eval_api._generation["running"] is False
+
+
+def test_a_first_pass_review_suggests_but_does_not_decide(chunks_file, candidates, isolated_eval_store):
+    eval_candidates.generate(candidates, chunks_file, n=1, model="m", refusals=False,
+                             ask=lambda p: '{"question": "병장 봉급은?", "answer": "병장 기준 100,000원이다."}')
+    cid = candidates.items("pending")[0]["id"]
+    item = candidates.suggest(cid, "approve", "근거와 일치. 질문에 연도를 넣음", question="2026년 병장 봉급은?", answer="병장 기준 100,000원")
+    assert (item["status"], item["suggestion"], item["question"], item["answer"]) == ("pending", "approve", "2026년 병장 봉급은?", "병장 기준 100,000원")
+    assert item["suggestion_note"] == "근거와 일치. 질문에 연도를 넣음" and isolated_eval_store.cases() == []      # 평가 항목은 아직 아니다
+    with pytest.raises(ValueError):
+        candidates.suggest(cid, "maybe", "")
+    candidates.review(cid, "approve", reviewer="admin")
+    with pytest.raises(ValueError):
+        candidates.suggest(cid, "reject", "늦은 의견")                                    # 검토가 끝난 후보는 바꾸지 않는다
+
+
+def test_old_candidate_tables_gain_the_suggestion_columns(tmp_path):
+    import sqlite3
+    path = tmp_path / "old.db"
+    with sqlite3.connect(path) as db:
+        db.executescript(eval_candidates.SCHEMA)
+    store = eval_candidates.CandidateStore(path)
+    store.add("text", "answer", "질문 하나는?", "답", [], "m")
+    assert store.items("pending")[0]["suggestion"] == ""

@@ -76,6 +76,16 @@ CREATE TABLE IF NOT EXISTS eval_candidates (
     case_id TEXT NOT NULL DEFAULT ''
 );
 """
+# 1차 검토(사람이 확정하기 전의 권장): approve / reject 와 그 이유. 확정은 review 가 한다.
+SUGGESTION_COLUMNS = {"suggestion": "TEXT NOT NULL DEFAULT ''", "suggestion_note": "TEXT NOT NULL DEFAULT ''"}
+
+
+def _prepare(connection: sqlite3.Connection) -> None:
+    connection.executescript(SCHEMA)
+    present = {row[1] for row in connection.execute("PRAGMA table_info(eval_candidates)")}
+    for column, ddl in SUGGESTION_COLUMNS.items():
+        if column not in present:
+            connection.execute(f"ALTER TABLE eval_candidates ADD COLUMN {column} {ddl}")
 
 
 def _now() -> str:
@@ -134,7 +144,7 @@ def _source(c: dict) -> dict:
 class CandidateStore:
     def __init__(self, path: Path | None = None):
         self.path = path or chat_history.ROOT / "data/chat-history.db"
-        self._db = sqlite_init.Initialiser(self.path, lambda connection: connection.executescript(SCHEMA))
+        self._db = sqlite_init.Initialiser(self.path, _prepare)
 
     def _connect(self) -> sqlite3.Connection:
         return self._db.connect()
@@ -164,6 +174,23 @@ class CandidateStore:
         with closing(self._connect()) as db:
             row = db.execute("SELECT * FROM eval_candidates WHERE id = ?", (candidate_id,)).fetchone()
         return self._item(row) if row else None
+
+    def suggest(self, candidate_id: str, suggestion: str, note: str, question: str = "", answer: str = "") -> dict | None:
+        """1차 검토: 고친 질문·답과 권장(approve/reject), 그 이유를 남긴다. 평가 항목은 만들지 않는다(사람이 review 로 확정)."""
+        if suggestion not in ("approve", "reject"):
+            raise ValueError("suggestion 은 approve 또는 reject 입니다.")
+        item = self.get(candidate_id)
+        if item is None:
+            return None
+        if item["status"] != "pending":
+            raise ValueError("이미 검토한 후보입니다.")
+        try:
+            with closing(self._connect()) as db, db:
+                db.execute("UPDATE eval_candidates SET suggestion = ?, suggestion_note = ?, question = ?, answer = ? WHERE id = ?",
+                           (suggestion, note.strip(), (question or item["question"]).strip(), (answer or item["answer"]).strip(), candidate_id))
+        except sqlite3.IntegrityError as exc:
+            raise ValueError("같은 질문의 후보가 이미 있습니다.") from exc
+        return self.get(candidate_id)
 
     def review(self, candidate_id: str, action: str, reviewer: str, question: str = "", answer: str = "", note: str = "") -> dict | None:
         """approve: 고친 질문·답으로 평가 항목을 만들고 그 항목을 돌려준다. reject: 버린 후보를 돌려준다. 없으면 None."""

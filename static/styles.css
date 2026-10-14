@@ -70,7 +70,7 @@ body:not([data-role="admin"]) [data-admin]{display:none!important}
 body[data-role="user"] .tabPanel:not(#tab-ask):not(#tab-mine){display:none!important}
 /* 내 기록은 계정으로 로그인했을 때만 있다(계정 없는 설치·접속 토큰에는 '나'가 없다) */
 body:not([data-auth-mode="accounts"]) [data-account]{display:none!important}
-.candidate input,.candidate textarea{width:100%}.candidate label{margin:6px 0}.candidateEvidence{margin:6px 0}.candidateEvidence summary{cursor:pointer;font-size:13px;color:#475467}
+.candidate input,.candidate textarea{width:100%}.candidateSuggestion{margin:4px 0;padding:6px 10px;border-radius:6px;font-size:13px;background:#f4f6f8}.candidateSuggestion.approve{border-left:4px solid #0ca30c}.candidateSuggestion.reject{border-left:4px solid #d03b3b}.candidate label{margin:6px 0}.candidateEvidence{margin:6px 0}.candidateEvidence summary{cursor:pointer;font-size:13px;color:#475467}
 /* 운영 상태: 상태 색(정상·주의·위험)은 기호·글자와 함께 쓴다 */
 .opsBanner[hidden]{display:none}
 .opsBanner{display:flex;gap:10px;align-items:center;margin:0 0 12px;padding:10px 14px;border-radius:10px;border:1px solid;font-size:14px}

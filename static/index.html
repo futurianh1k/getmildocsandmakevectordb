@@ -92,7 +92,7 @@
       <p class="hint">이 서버의 로컬 답변 모델이 최신 문서부터 고른 청크로 질문·정답 후보를 만듭니다. 답의 수치가 원문에 없으면 후보에서 뺍니다.
         답하지 말아야 할 질문(범위 밖, 자료에 없음, 틀린 전제, 의견 요청)도 함께 넣습니다. <b>정답은 사람이 근거와 대조해 확인한 뒤 승인합니다.</b> 승인한 것만 평가셋에 들어갑니다.</p>
       <div class="historyFilters"><label>만들 후보 수<input id="candidateCount" type="number" min="0" max="300" value="60"></label></div>
-      <div class="actions"><button id="generateCandidates">후보 만들기</button><span id="candidateProgress" class="hint"></span></div>
+      <div class="actions"><button id="generateCandidates">후보 만들기</button><button id="applySuggestions" class="secondary" hidden></button><span id="candidateProgress" class="hint"></span></div>
       <p class="hint" id="candidateCounts"></p>
       <p id="candidateMessage" class="hint" role="status" aria-live="polite"></p>
       <div id="candidateList"></div>
