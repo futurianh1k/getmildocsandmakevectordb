@@ -23,8 +23,12 @@ model_api.py → 연결 검사 / 모델 다운로드 / OCR / 색인 작업 API
            └─ data/vectordb-registry.json → 버전 목록·모델별 선택 상태
 ```
 
-`app.py`와 `static/`은 질의응답·문서 수집·장비/모델·OCR 실험·VectorDB 관리의
-5개 탭을 제공한다. 수집 API의 연도 필터는 발간일을 우선하며 웹 기본값은 최근 5개년이다.
+`app.py`와 `static/`은 탭 11개를 제공한다(2026-10-14).
+- 모든 계정: 질의응답, 내 기록
+- 관리자: 대화 기록, 평가, 문서 수집, 장비·모델, OCR 실험, VectorDB 관리, 관리자 설정, 회원 관리, 운영 상태
+
+화면에서 탭을 숨기는 것은 편의이고, 권한은 `security.auth_middleware`가 API마다 판정한다([accounts.md](accounts.md)).
+수집 API의 연도 필터는 발간일을 우선하며 웹 기본값은 최근 5개년이다.
 수집 기록은 작업 폴더의 `job_status.json`과 `data/crawl-jobs/`에서 복원한다.
 OCR 원문 API는 등록된 PDF ID로 원본·페이지 이미지를 반환한다.
 
@@ -33,6 +37,28 @@ OCR 원문 API는 등록된 PDF ID로 원본·페이지 이미지를 반환한�
 검색은 현재 선택한 임베딩 구성과 일치하는 DB를 사용한다.
 스냅샷이 참조하는 원본 PDF·도표 이미지 경로는 따로 보존한다.
 자세한 API·저장·복원 동작은 [웹 이력과 버전 관리](ui-history-and-versions.md)를 따른다.
+
+## 질의응답 한 건의 흐름 (2026-10-14)
+
+```text
+브라우저 ─ POST /api/ask/stream ─→ security.auth_middleware (로그인·역할·출처 확인, 세션 확인은 스레드에서)
+    ↓
+ask_api._ask_runtime → 장비·모델 탭의 모델·리랭커, 관리자 설정(근거 수·글자 수·답변 상한)
+    ↓
+rag_answer.AnswerEngine._prepare
+    ├─ rag_index.Retriever.search: 벡터 + BM25 → RRF → 리랭커 → 최신판 가산
+    │    (추이 질문도 최신판 우선, 문서당 근거 수 제한, 최신판부터 번호)
+    ├─ 관련도 문턱: 리랭커 최고 점수 < 0.3 → 모델에 묻지 않음 (refusal=low_relevance)
+    ├─ 깨진 근거 제외
+    └─ fit_to_context: 지시문·질문·답변 상한·이미지를 먼저 확보하고 근거를 줄여 넣음 (context_trimmed)
+    ↓
+모델 (로컬 Ollama / API), 실시간 출력
+    ↓
+_finish: 근거 번호가 없으면 보류(refusal=uncited, withheld), 확인 필요 표시
+         (uncited · unverified · weak_citations · speculative)
+    ↓
+chat_history.record → data/chat-history.db (질문자 계정, 실행 조건, 보류한 원래 답)
+```
 
 ## 기존 파이프라인 데이터 흐름 (초기 API 구성)
 
@@ -71,7 +97,7 @@ ask_api.py  /api/ask, /api/figures/<id>, /api/rag/status  →  static/ (질의�
 | `ocr_scanned.py` | 스캔 페이지 OCR. 페이지별 캐시라 중단 후 이어서 실행 가능 |
 | `figure_enricher.py` | 도표·표 VLM 처리(영역 자르기, 프롬프트, 명칭 오독 교정, 수치 검증, 표 누락률) |
 | `rag_index.py` | 임베딩·색인 생성(바뀐 청크만 재계산), `Retriever`(하이브리드 검색 + 리랭킹) |
-| `rag_answer.py` | `AnswerEngine`: 근거 구성, 모델 선택, 답변 생성, 근거에 없는 수치 표시 |
+| `rag_answer.py` | `AnswerEngine`: 근거 구성, 지시문, 문맥 맞추기, 관련도 문턱, 답변 생성, 보류와 확인 필요 표시([responsible-ai.md](responsible-ai.md)) |
 | `rag_eval.py` | 질문 세트 생성, 설정별 recall@k/MRR 비교 |
 | `hardware.py` | CPU·RAM·디스크·NVIDIA GPU 상태와 로컬 AI 사용 가능 여부 |
 | `model_control.py`, `ai_transport.py` | 역할별 모델 정책·선택 저장, API/Ollama 요청과 GPU offload 검사 |
@@ -81,7 +107,13 @@ ask_api.py  /api/ask, /api/figures/<id>, /api/rag/status  →  static/ (질의�
 | `ocr_local.py` | Paddle GPU / Tesseract CPU의 고정 페이지 비교와 결과 캐시 |
 | `serve_models.py` | GPU별 Ollama 실행과 vLLM 실행 계획 |
 | `build_vectordb.py` | 데이터셋·색인 생성, 검증과 성능 기록 CLI |
-| `app.py`, `static/` | 웹 UI, 수집 작업 API, 서버 시작·종료(lifespan). 질의응답·RAG 설정·도표·색인 상태는 `ask_api.py`, 계정은 `auth_api.py`, 대화 기록은 `history_api.py`, 평가셋은 `eval_api.py`, 장비·모델·VectorDB는 `model_api.py` |
+| `app.py`, `static/` | 웹 UI, 수집 작업 API, 서버 시작·종료(lifespan). 질의응답·RAG 설정·도표·색인 상태는 `ask_api.py`, 계정은 `auth_api.py`, 대화 기록·내 기록은 `history_api.py`, 평가셋·후보는 `eval_api.py`, 장비·모델·VectorDB는 `model_api.py`, 운영 감시는 `monitoring_api.py` |
+| `security.py` | 요청한 주체(`principal`), 로그인·역할·출처 판정 미들웨어, 믿을 수 있는 접속 주소(`client_address`), 쓰기 경로·크롤 URL·LLM 엔드포인트 검증 |
+| `accounts.py` | 계정·세션·감사 기록 저장소(`data/users.db`), 비밀번호 해시, 로그인 실패 제한, 명령줄 |
+| `chat_history.py`, `eval_cases.py`, `eval_candidates.py` | 대화 기록(질문자 평가와 관리자 검수 분리), 평가 항목·실행·채점, 평가 후보(로컬 모델 생성·1차 검토·사람 확정). 모두 `data/chat-history.db` |
+| `sqlite_init.py` | SQLite 저장소의 첫 연결 준비(한 번, 한 스레드, WAL 전환이 잠금에 걸리면 재시도) |
+| `monitoring.py` | 5분 점검(질문 지표·디스크·GPU·서비스·백업·설정 예산), 경보와 기록(`data/monitoring/`) |
+| `scripts/backup.py`, `scripts/systemd.sh`, `scripts/check.sh` | 백업·검증·복원, systemd 사용자 서비스·타이머 설치, 린트·테스트·브라우저 테스트 점검 |
 | `models.py` | 설정 기본값, `.env`의 `LLM_API_KEY` 읽기 |
 
 생성물 폴더(`data/`, `dataset/`, `vectordb/`, `eval/`)와 `.env`는 git에 올리지 않는다.
@@ -130,7 +162,7 @@ ask_api.py  /api/ask, /api/figures/<id>, /api/rag/status  →  static/ (질의�
 ### 검색 (`rag_index.py`)
 - 벡터 40 + BM25 40 → RRF 결합 → 상위 20개 리랭킹. 리랭커가 R@1을 0.747 → 0.873으로 가장 크게 올렸다.
 - **판(연도) 필터**는 "2020년 국방백서"처럼 판을 지정할 때만 적용한다. "1999년 국방비"의 1999는 내용 연도라 필터하지 않는다.
-- 연도 지정이 없으면 같은 점수대에서 최신판 우선(연도 차이 × 0.03 감점).
+- 연도 지정이 없으면 같은 점수대에서 최신판 우선(연도 차이 × 0.03 감점). 리랭커를 켠 지금은 관련도(0~1)가 먼저이고 연도는 같은 점수대에서 순서를 정한다.
   - 리랭커를 쓰지 않으면 RRF 점수(약 0.016~0.033) 폭보다 1년 감점(0.03)이 커서, 사실상 후보 안에서 연도순이 된다.
 - '변화·추이·역대' 같은 추이 질문도 최신판 우선으로 고른다(문서당 근거 수 제한). 근거는 최신판부터 번호를 매기고([1]이 가장 최근 판), 지시문도 여러 연도의 자료는 최신 자료부터 제시하게 한다. 근거 수가 모자라면 오래된 판부터 빠진다.
 - Qdrant 로컬 모드는 한 프로세스만 같은 DB 폴더를 열 수 있다.
