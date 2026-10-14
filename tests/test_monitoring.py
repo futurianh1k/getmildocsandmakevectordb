@@ -26,6 +26,8 @@ def site(tmp_path, isolated_chat_history, monkeypatch):
     monkeypatch.setattr(monitoring, "_services", lambda: {name: {"enabled": True, "active": True, "restarts": 0}
                                                           for name in ("web", "text", "vision", "rerank")})
     monkeypatch.setattr(monitoring, "_http_ok", lambda url: True)
+    monkeypatch.setattr(monitoring, "_budget", lambda: [{"style": "report", "label": "보고서", "prompt_tokens": 5000, "max_tokens": 2500,
+                                                         "context_tokens": 8192, "fits": True}])
     return root
 
 
@@ -91,6 +93,13 @@ def test_problems_become_alerts(site, monkeypatch, change, key, level):
                                                           "utilization_percent": 99, "temperature_c": 88}])
     alerts = {a["key"]: a for a in monitoring.evaluate(monitoring.collect(site, NOW))}
     assert alerts[key]["level"] == level and alerts[key]["message"]
+
+
+def test_settings_that_overflow_the_model_context_are_a_warning(site, monkeypatch):
+    monkeypatch.setattr(monitoring, "_budget", lambda: [{"style": "report", "label": "보고서", "prompt_tokens": 23806, "max_tokens": 2500,
+                                                         "context_tokens": 8192, "fits": False}])
+    alert = next(a for a in monitoring.evaluate(monitoring.collect(site, NOW)) if a["key"] == "settings:context")
+    assert alert["level"] == "warning" and "8,192토큰" in alert["message"] and "26,306토큰" in alert["message"]
 
 
 def test_services_that_are_not_installed_are_not_expected(site, monkeypatch):

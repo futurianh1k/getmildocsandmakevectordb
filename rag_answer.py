@@ -39,7 +39,9 @@ SYSTEM_PROMPT = """너는 국방부 정책자료(국방백서 등)를 근거로 
 규칙:
 1. 아래 [근거]에 있는 내용만 사용한다. 일반 상식·사전 지식·추측은 쓰지 않는다.
    근거에 답이 없거나 무관한 요청이면 번호 없이 "제공된 자료에서 확인할 수 없습니다."라고만 답한다.
-   근거가 질문의 일부에만 답하면 확인되는 부분만 답하고 확인할 수 없는 부분을 밝힌다.
+   근거가 있어도 확실히 답할 수 없으면 같다: 근거가 질문과 다른 대상·연도·조건을 말하거나, 같은 시점의 근거끼리 다른데
+   어느 쪽이 맞는지 알 수 없거나, 글이 깨지거나 잘려 뜻이 분명하지 않으면.
+   근거가 질문의 일부에만 답하면 확인되는 부분만 답하고 확인할 수 없는 부분을 밝힌다. '~로 보인다', '아마'처럼 짐작으로 채우지 않는다.
 2. 사실을 말하는 문장마다 근거 번호를 [1], [2]처럼 붙인다. 근거 번호를 붙일 수 없는 내용은 쓰지 않는다.
 3. 수치·날짜·고유명사는 근거에 적힌 그대로 쓴다. 표에 같은 항목의 값이 여러 열로 있으면(예: 본예산/추경예산) 열 이름과 함께 모두 제시한다.
    수치가 가리키는 대상도 근거 그대로 쓴다. 예: 근거가 '전차와 장갑차 6,900여 대'면 '전차 6,900여 대'로 바꾸지 않는다.
@@ -190,6 +192,14 @@ def weak_citations(answer: str, sources: list[dict]) -> list[dict]:
 
 
 LIMITS_HEADING_RE = re.compile(r"^#+\s*참고 및 한계")
+# 짐작 표현. 근거에도 같은 표현이 있으면(예: 계획 문서의 '~할 것으로 예상된다') 근거를 옮긴 것이라 표시하지 않는다.
+SPECULATIVE_RE = re.compile(r"것으로 보인다|것으로 보입니다|로 보인다|로 보입니다|아마|추정된다|추정됩니다|짐작|것 같다|것 같습니다|"
+                            r"가능성이 있|가능성이 높|예상된다|예상됩니다|추측")
+# 문맥 맞추기(실측 2026-10-14, qwen3:14b: 본문 0.64, 표 0.74, 섞인 근거 0.76 토큰/자). 여유를 두어 0.78 로 센다.
+GUARD_TOKENS_PER_CHAR = 0.78
+TEMPLATE_TOKENS = 150        # 대화 틀(역할 표시 등)
+IMAGE_TOKENS = 1300          # 도표 이미지 한 장
+MIN_SOURCE_CHARS = 600       # 이보다 짧게 자르느니 순위가 낮은 근거를 뺀다
 
 
 def uncited_sentences(answer: str, n_sources: int) -> list[str]:
@@ -210,6 +220,41 @@ def uncited_sentences(answer: str, n_sources: int) -> list[str]:
         if len(set(tokenize(claim))) >= MIN_CLAIM_TOKENS:
             flagged.append(claim[:120])
     return flagged
+
+
+def _claim(line: str) -> str:
+    claim = re.sub(r"\*\*[^*]+\*\*", " ", re.sub(r"\[\d+\]", "", line.strip()))
+    return re.sub(r"[*_`>]+|^\s*(?:[-+]|\d+\.)\s+", " ", claim).strip()
+
+
+def speculative_sentences(answer: str, sources: list[dict]) -> list[str]:
+    """근거에 없는 짐작 표현('~로 보인다', '아마', '추정된다')이 든 문장. 지시문은 짐작으로 채우지 말라고 한다."""
+    texts = {s["n"]: s["text"] for s in sources}
+    flagged = []
+    for line in answer.splitlines():
+        if not line.strip() or line.lstrip().startswith(("#", "|")):
+            continue
+        cited = [int(n) for n in re.findall(r"\[(\d+)\]", line) if int(n) in texts]
+        corpus = "\n".join(texts[n] for n in cited) if cited else "\n".join(texts.values())
+        if any(m.group(0) not in corpus for m in SPECULATIVE_RE.finditer(line)):
+            flagged.append(_claim(line)[:120])
+    return flagged
+
+
+def fit_to_context(labels: list[str], per_source: int, fixed_chars: int, context_tokens: int | None, max_tokens: int,
+                   images: int = 0) -> tuple[int, int]:
+    """(넣을 근거 수, 근거당 글자 수). 모델 문맥을 넘으면 Ollama 는 입력의 앞부분(지시문)부터 잘라 버린다.
+    그래서 지시문·질문·답변 상한·이미지를 먼저 빼고 남는 자리에 근거를 넣는다. 근거당 글자를 MIN_SOURCE_CHARS 까지 줄이고,
+    그래도 넘치면 순위가 낮은(뒤쪽) 근거부터 뺀다. 문맥 크기를 모르면(API 모델) 그대로 둔다."""
+    if not context_tokens or not labels:
+        return len(labels), per_source
+    room = (context_tokens - max_tokens - TEMPLATE_TOKENS - images * IMAGE_TOKENS) / GUARD_TOKENS_PER_CHAR - fixed_chars
+    floor = min(per_source, MIN_SOURCE_CHARS)
+    for n in range(len(labels), 0, -1):
+        per = int((room - sum(len(label) + 3 for label in labels[:n])) / n)
+        if per >= floor:
+            return n, min(per, per_source)
+    return 1, max(100, int(room - len(labels[0]) - 3))
 
 
 def fit_context(texts: list[str], per_source: int) -> list[str]:
@@ -313,14 +358,12 @@ class AnswerEngine:
                 "figure_id": h.get("figure_id", "") if img and Path(img).exists() else "",
                 "source_url": h.get("source_url", ""), "label": _source_label(n, h),
             })
-        prepared = {"question": question, "sources": sources, "trend": trend, "style": style, "refusal": refusal,
+        prepared = {"question": question, "sources": sources, "trend": trend, "style": style, "refusal": refusal, "context_trimmed": {},
                     "unreadable_sources": unreadable, "t_search": t_search, "figs": [], "model": "", "messages": [], "route": None, "max_tokens": 0}
         if not sources:
             return prepared
 
         context_chars = runtime.get("context_chars", 1100) if runtime else CONTEXT_CHARS_PER_SOURCE
-        texts = fit_context([s["text"] for s in sources], context_chars)
-        context = "\n\n".join(f"{s['label']}\n{text}" for s, text in zip(sources, texts))
         # 도표 이미지는 상위 3개 안에서 1위이거나 리랭커 점수가 아주 높을 때만 쓴다.
         # (무관한 도표도 0.8대 점수를 받는 경우가 있어 기준 점수를 둔다. 기본 0.95)
         figs = [s for s in sources[:3] if s["figure_id"] and (s["n"] == 1 or s["score"] >= tuning.figure_score_min)]
@@ -329,6 +372,17 @@ class AnswerEngine:
             # 추이 질문은 여러 판을 견줘야 한다. 1번 판의 이미지 한 장을 붙이면 답이 그 해에서 멈추므로
             # 여러 판의 표를 글로 함께 읽게 한다.
             figs = []
+        route = runtime["vision" if figs else "chat"] if runtime else None
+        max_tokens = runtime.get("max_tokens", 1500) if runtime else int(os.getenv("RAG_MAX_TOKENS", "3000"))
+        local_context = route.get("context") if route and route.get("provider") != "api" else None
+        keep, per_source = fit_to_context([s["label"] for s in sources], context_chars, len(prompt) + len(question) + 20,
+                                          local_context, max_tokens, len(figs))
+        if keep < len(sources) or per_source < context_chars:
+            prepared["context_trimmed"] = {"dropped": len(sources) - keep, "per_source_chars": per_source}
+            sources = prepared["sources"] = sources[:keep]
+            figs = [s for s in figs if s["n"] <= keep]
+        texts = fit_context([s["text"] for s in sources], per_source)
+        context = "\n\n".join(f"{s['label']}\n{text}" for s, text in zip(sources, texts))
         user_text = f"[근거]\n{context}\n\n[질문]\n{question}"
         if figs:
             model = runtime["vision"]["model"] if runtime else VLM_MODEL
@@ -343,13 +397,12 @@ class AnswerEngine:
         else:
             model = runtime["chat"]["model"] if runtime else TREND_MODEL if trend else TEXT_MODEL
             messages = [{"role": "system", "content": prompt}, {"role": "user", "content": user_text}]
-        return {**prepared, "figs": figs, "model": model, "messages": messages,
-                "route": runtime["vision" if figs else "chat"] if runtime else None,
-                "max_tokens": runtime.get("max_tokens", 1500) if runtime else int(os.getenv("RAG_MAX_TOKENS", "3000"))}
+        return {**prepared, "figs": figs, "model": model, "messages": messages, "route": route, "max_tokens": max_tokens}
 
     def _empty(self, p: dict) -> dict:
         return {"question": p["question"], "answer": NOT_FOUND, "sources": [], "cited": [], "model": "",
-                "used_images": [], "unverified": [], "weak_citations": [], "uncited": [], "refusal": p["refusal"], "withheld": "",
+                "used_images": [], "unverified": [], "weak_citations": [], "uncited": [], "speculative": [], "refusal": p["refusal"],
+                "withheld": "", "context_trimmed": p.get("context_trimmed", {}),
                 "trend": p["trend"], "style": p["style"],
                 "unreadable_sources": p["unreadable_sources"], "truncated": False,
                 "timing": {"search": round(p["t_search"], 2), "generate": 0.0}}
@@ -373,7 +426,8 @@ class AnswerEngine:
             if text != NOT_FOUND else [],
             "weak_citations": weak_citations(text, sources) if text != NOT_FOUND else [],
             "uncited": uncited_sentences(text, len(sources)) if text != NOT_FOUND else [],
-            "refusal": refusal, "withheld": withheld,
+            "speculative": speculative_sentences(text, sources) if text != NOT_FOUND else [],
+            "refusal": refusal, "withheld": withheld, "context_trimmed": p.get("context_trimmed", {}),
             "unreadable_sources": p["unreadable_sources"],
             "truncated": truncated, "max_tokens": p["max_tokens"],
             "trend": p["trend"], "style": p["style"],

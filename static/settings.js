@@ -75,7 +75,7 @@
       const total = row.prompt_tokens + row.max_tokens;
       let text = `${row.label} — 입력 약 ${num(row.prompt_tokens)}토큰 (근거 ${row.sources}개 × ${num(row.context_chars)}자) + 답변 상한 ${num(row.max_tokens)}토큰 = 약 ${num(total)}토큰`;
       if (row.fits === true) text += ` · 문맥 안에 들어갑니다 (여유 약 ${num(row.context_tokens - total)}토큰)`;
-      if (row.fits === false) text += ` · 문맥을 약 ${num(total - row.context_tokens)}토큰 넘습니다. 답변이 상한보다 일찍 끊길 수 있으니 근거 수나 근거당 글자 수를 줄이거나 답변 상한을 낮추세요.`;
+      if (row.fits === false) text += ` · 문맥을 약 ${num(total - row.context_tokens)}토큰 넘습니다. 답할 때 지시문이 잘리지 않도록 순위가 낮은 근거를 빼고 근거를 줄여 맞춥니다. 근거 수나 근거당 글자 수를 줄이거나 답변 상한을 낮추세요.`;
       return node('p', text, row.fits === false ? 'budgetRow error' : 'budgetRow');
     }));
   }

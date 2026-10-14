@@ -130,28 +130,28 @@ def main():
             page.fill("#rag-rerank_top", "20")
 
             # 3. 보고서 길이를 늘려 저장한다. 문맥 안에 들어가는 조합이다(근거당 글자 수를 줄였다).
-            page.fill("#rag-report_max_tokens", "4000")
+            page.fill("#rag-report_max_tokens", "3000")
             page.fill("#rag-context_chars_local_report", "600")
             page.fill("#rag-report_k", "7")
             page.click("#saveRagSettings")
             page.wait_for_function("document.getElementById('ragSettingsMessage').textContent.includes('다음 질문부터 적용')")
             saved = json.loads(settings_store.path.read_text())
-            assert (saved["report_max_tokens"], saved["context_chars_local_report"], saved["report_k"]) == (4000, 600, 7)
+            assert (saved["report_max_tokens"], saved["context_chars_local_report"], saved["report_k"]) == (3000, 600, 7)
             assert "변경됨" in page.inner_text("#ragSettingsFields") and page.is_enabled("#resetRagSettings")
-            assert "4,000" in page.inner_text("#ragBudget") and page.locator(".budgetRow.error").count() == 0
+            assert "3,000" in page.inner_text("#ragBudget") and page.locator(".budgetRow.error").count() == 0
             shot("2-saved")
 
             # 4. 다시 열어도 저장한 값이 남아 있고, 질문에 그 값이 쓰인다. 끊긴 답변은 화면에 알린다.
             page.goto(base + "/?tab=admin")
             page.wait_for_selector("#rag-report_max_tokens")
-            assert page.input_value("#rag-report_max_tokens") == "4000"
+            assert page.input_value("#rag-report_max_tokens") == "3000"
             page.click('[data-tab="ask"]')
             page.fill("#question", "북한 특수작전군 병력 규모는?")
             page.click("#askBtn")
             page.wait_for_selector("#verifyWarn:not([hidden])")
-            assert engine.calls[-1] == {"k": 7, "style": "report", "max_tokens": 4000, "context_chars": 600}
+            assert engine.calls[-1] == {"k": 7, "style": "report", "max_tokens": 3000, "context_chars": 600}
             warning = page.inner_text("#verifyWarn")
-            assert "길이 상한(4,000토큰)" in warning and "관리자 설정" in warning
+            assert "길이 상한(3,000토큰)" in warning and "관리자 설정" in warning
             shot("3-truncated-answer")
 
             # 5. 문맥을 넘는 값은 저장은 되지만 경고한다.

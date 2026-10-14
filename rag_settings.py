@@ -18,7 +18,8 @@ logger = logging.getLogger(__name__)
 ROOT = Path(__file__).resolve().parent
 STYLE_LABELS = {"report": "보고서", "brief": "간결"}
 # 한국어 근거 글의 토큰 수 어림값. 실측: 근거 8개×700자가 약 2,900토큰(qwen3 토크나이저).
-TOKENS_PER_CHAR = 0.55
+# 실측(2026-10-14, qwen3:14b): 본문 0.64, 표 0.74, 섞인 근거 0.76 토큰/자. 예전 값 0.55 는 20~35% 적게 셌다.
+TOKENS_PER_CHAR = 0.75
 # 근거마다 붙는 출처 표시줄("[1] 제목 | p.20 | 본문 | 장절")의 어림 길이
 SOURCE_LABEL_CHARS = 80
 
@@ -42,7 +43,7 @@ class RagSettings(BaseModel):
     brief_k: int = _field(6, SOURCES, "간결 근거 수", "간결 형식에서 모델에 주는 근거(청크) 수.", ge=1, le=20)
     context_chars_api: int = _field(1100, SOURCES, "근거당 글자 수 — API 모델",
         "답변 모델이 모두 API일 때 근거 하나에서 모델에 주는 글자 수.", ge=200, le=6000)
-    context_chars_local_report: int = _field(1000, SOURCES, "근거당 글자 수 — 로컬 모델·보고서",
+    context_chars_local_report: int = _field(600, SOURCES, "근거당 글자 수 — 로컬 모델·보고서",
         "로컬 모델로 보고서를 쓸 때 근거 하나에서 주는 글자 수. 로컬 모델은 문맥이 작아 근거가 길면 답변 자리가 줄어든다.",
         ge=200, le=6000)
     context_chars_local_brief: int = _field(700, SOURCES, "근거당 글자 수 — 로컬 모델·간결",

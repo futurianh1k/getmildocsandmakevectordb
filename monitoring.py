@@ -79,6 +79,16 @@ def _services() -> dict[str, dict]:
     return found
 
 
+def _budget() -> list[dict]:
+    """관리자 설정(근거 수·근거당 글자 수·답변 상한)이 지금 답변 모델의 문맥에 들어가는가(rag_settings.budget)."""
+    import ask_api
+    import rag_settings
+    from rag_answer import STYLES
+    models = ask_api._answer_models()
+    return rag_settings.budget(rag_settings.store.load(), local=models["local"], context_tokens=models["context_tokens"],
+                               prompt_chars={style: len(prompt) for style, prompt in STYLES.items()})
+
+
 def _http_ok(url: str) -> bool:
     try:
         return urllib.request.urlopen(url, timeout=5).status == 200
@@ -148,7 +158,7 @@ def collect(root: Path = ROOT, now: datetime | None = None) -> dict:
                       "free_gib": round((total - used) / 2 ** 30, 1)})
     services = {name: {**s, "healthy": _http_ok(HEALTH[name]) if s["enabled"] else None} for name, s in _services().items()}
     return {"at": _iso(now), "questions": {"hour": _question_stats(hour), "day": _question_stats(day)},
-            "disks": disks, "gpus": _gpus(), "services": services, "backup": _backup(root, now)}
+            "disks": disks, "gpus": _gpus(), "services": services, "backup": _backup(root, now), "budget": _budget()}
 
 
 # ---- 판정 -------------------------------------------------------------------
@@ -187,6 +197,12 @@ def evaluate(snapshot: dict, previous: dict | None = None) -> list[dict]:
     for g in snapshot["gpus"]:
         if (g.get("temperature_c") or 0) >= GPU_TEMP_WARN:
             alert(f"gpu:{g['index']}", "warning", f"GPU {g['index']} 온도 {g['temperature_c']}℃")
+    over = [b for b in snapshot.get("budget", []) if b["fits"] is False]
+    if over:
+        worst = max(over, key=lambda b: b["prompt_tokens"] + b["max_tokens"])
+        alert("settings:context", "warning", f"관리자 설정의 근거 양이 모델 문맥({worst['context_tokens']:,}토큰)을 넘습니다"
+              f"({', '.join(b['label'] for b in over)}: 약 {worst['prompt_tokens'] + worst['max_tokens']:,}토큰). "
+              "답할 때 근거를 줄여 맞추지만, 관리자 설정에서 근거 수·근거당 글자 수를 줄이는 것이 좋습니다.")
     hour, day = snapshot["questions"]["hour"], snapshot["questions"]["day"]
     if hour["total"] >= HOUR_MIN and hour["error_rate"] >= ERROR_RATE_CRIT:
         alert("questions:errors", "critical", f"최근 1시간 질문 {hour['total']}건 중 {hour['errors']}건 실패")

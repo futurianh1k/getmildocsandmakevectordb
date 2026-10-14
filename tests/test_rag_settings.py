@@ -22,7 +22,8 @@ from test_report_answer import StubEngine, engine, fake_stream, hit, runtime
 def test_defaults_keep_the_previous_fixed_values():
     s = RagSettings()
     assert (s.report_max_tokens, s.brief_max_tokens, s.report_k, s.brief_k) == (2500, 1500, 8, 6)
-    assert (s.context_chars_api, s.context_chars_local_report, s.context_chars_local_brief) == (1100, 1000, 700)
+    # 로컬·보고서는 1,000 → 600(2026-10-14): 실측 토큰 비율로 보면 1,000자는 8,192토큰 문맥을 넘어 지시문이 잘렸다.
+    assert (s.context_chars_api, s.context_chars_local_report, s.context_chars_local_brief) == (1100, 600, 700)
     assert (s.search_candidates, s.rerank_top, s.spare_hits) == (40, 20, 6)
     assert (s.trend_pool, s.trend_per_document, s.trend_min_sources) == (20, 2, 8)
     assert s.figure_images is True and s.figure_score_min == 0.95

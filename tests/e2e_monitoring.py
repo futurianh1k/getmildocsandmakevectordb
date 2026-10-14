@@ -52,6 +52,7 @@ def main():
                                      "utilization_percent": 5, "temperature_c": 41}]
         monitoring._services = lambda: {name: {"enabled": True, "active": True, "restarts": 0} for name in ("web", "text", "vision", "rerank")}
         monitoring._http_ok = lambda url: True
+        monitoring._budget = lambda: []
 
         with socket.socket() as listener:
             listener.bind(("127.0.0.1", 0))

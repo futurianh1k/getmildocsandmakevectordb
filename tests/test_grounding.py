@@ -100,3 +100,71 @@ def test_refusals_and_withheld_answers_are_kept_for_review(tmp_path):
     result = {"answer": rag_answer.NOT_FOUND, "sources": [], "refusal": "uncited", "withheld": "지어낸 답", "uncited": []}
     turn = store.get(store.record({"question": "병력 규모는?"}, result, {}))
     assert (turn["status"], turn["refusal"], turn["withheld"]) == ("not_found", "uncited", "지어낸 답")
+
+
+# ---- 문맥 맞추기: 넘치면 지시문이 잘려 '모른다' 규칙이 사라진다 --------------------------------
+
+def seen_prompt(monkeypatch, content="20만여 명이다. [1]"):
+    seen = []
+
+    def fake_chat(route, messages, max_tokens, metrics, operation="chat"):
+        seen.append({"system": messages[0]["content"], "user": messages[-1]["content"], "max_tokens": max_tokens})
+        return {"choices": [{"message": {"content": content}, "finish_reason": "stop"}]}
+    monkeypatch.setattr(ai_transport, "chat", fake_chat)
+    return seen
+
+
+def test_sources_are_trimmed_so_the_rules_always_fit_the_local_model(monkeypatch):
+    seen = seen_prompt(monkeypatch)
+    long_text = "병사 봉급은 계급별로 단계적으로 인상되었다. " * 120                       # 근거 하나에 약 3,000자
+    hits = [hit(n, text=long_text) for n in range(1, 21)]
+    rt = runtime(context_chars=2000, max_tokens=2500)
+    rt["chat"] = {**rt["chat"], "context": 8192}
+    res = engine(hits).answer("병사 봉급은?", k=20, runtime=rt, style="report")
+    sent = seen[0]
+    estimated = (len(sent["system"]) + len(sent["user"])) * rag_answer.GUARD_TOKENS_PER_CHAR + rag_answer.TEMPLATE_TOKENS
+    assert estimated + sent["max_tokens"] <= 8192                                         # 지시문이 잘리지 않는다
+    assert sent["system"] == rag_answer.system_prompt("report")
+    trimmed = res["context_trimmed"]
+    assert trimmed["dropped"] > 0 and trimmed["per_source_chars"] >= rag_answer.MIN_SOURCE_CHARS
+    assert len(res["sources"]) == 20 - trimmed["dropped"]                                  # 번호가 실제로 준 근거와 맞는다
+    assert [s["n"] for s in res["sources"]] == list(range(1, len(res["sources"]) + 1))
+
+
+def test_nothing_is_trimmed_when_it_fits_or_the_context_is_unknown(monkeypatch):
+    seen_prompt(monkeypatch)
+    rt = runtime()
+    rt["chat"] = {**rt["chat"], "context": 8192}
+    assert engine().answer("병력 규모는?", runtime=rt, style="report")["context_trimmed"] == {}
+    api = runtime()
+    api["chat"] = {**api["chat"], "provider": "api"}                                       # API 모델은 문맥이 크고 크기를 모른다
+    hits = [hit(n, text="가" * 3000) for n in range(1, 21)]
+    assert engine(hits).answer("병력 규모는?", k=20, runtime=api, style="report")["context_trimmed"] == {}
+
+
+def test_the_budget_estimate_uses_the_measured_token_rate():
+    import rag_settings
+    assert rag_settings.TOKENS_PER_CHAR >= 0.7                                            # 실측 0.64~0.76 토큰/자(qwen3:14b, 2026-10-14)
+    rows = rag_settings.budget(rag_settings.RagSettings(), local=True, context_tokens=8192,
+                               prompt_chars={k: len(v) for k, v in rag_answer.STYLES.items()})
+    assert all(r["fits"] for r in rows)                                                    # 기본 설정은 로컬 문맥에 들어간다
+
+
+# ---- 불확실하면 모른다 ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("style", ["brief", "report"])
+def test_the_prompt_says_to_refuse_when_unsure(style):
+    prompt = rag_answer.system_prompt(style)
+    for rule in ["확실히 답할 수 없으면", "다른 대상·연도·조건", "어느 쪽이 맞는지", "뜻이 분명하지 않으면", "짐작으로 채우지 않는다"]:
+        assert rule in prompt
+
+
+def test_guessing_words_the_sources_do_not_use_are_flagged(monkeypatch):
+    reply = "\n".join(["병력은 20만여 명이다. [1]",
+                       "앞으로는 더 늘어날 것으로 보인다. [1]",
+                       "전차는 아마 4,300여 대일 것이다. [2]",
+                       "2030년까지 인상될 것으로 예상된다. [3]"])
+    replying(monkeypatch, reply)
+    hits = [hit(1), hit(2, "전차 4,300여 대를 보유한다."), hit(3, "병 봉급은 2030년까지 인상될 것으로 예상된다.")]
+    res = engine(hits).answer("병력 규모는?", runtime=runtime(), style="report")
+    assert res["speculative"] == ["앞으로는 더 늘어날 것으로 보인다.", "전차는 아마 4,300여 대일 것이다."]   # 근거에 있는 '예상된다'는 짐작이 아니다

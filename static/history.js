@@ -21,6 +21,8 @@
     if (t.n_weak) out.push(`약한 인용 ${t.n_weak}`);
     if (t.truncated) out.push('길이 상한에서 끊김');
     if ((t.uncited || []).length) out.push(`근거 번호 없는 문장 ${t.uncited.length}`);
+    if ((t.speculative || []).length) out.push(`짐작 표현 ${t.speculative.length}`);
+    if (t.context_trimmed && t.context_trimmed.dropped) out.push(`문맥에 맞추려고 근거 ${t.context_trimmed.dropped}개 뺌`);
     if (t.refusal === 'low_relevance') out.push('관련 근거가 없어 답하지 않음');
     if (t.refusal === 'uncited') out.push('근거 번호 없는 답이라 보류함');
     if (t.rating === 1) out.push('검수: 좋은 답');
