@@ -22,6 +22,10 @@ set -euo pipefail
 # 아래에서 저장소 루트로 옮겨 가므로, 자기 자신은 절대 경로로 부른다(어느 폴더에서 실행해도 된다).
 SELF="$(cd "$(dirname "$0")" && pwd)/$(basename "$0")"
 cd "$(dirname "$0")/.."
+# 임시 파일도 /home 의 data/tmp 에 둔다. 정하지 않으면 도구들(Playwright 첨부 다운로드, Ollama, 테스트)이
+# 루트(/) 의 /tmp 를 쓰는데, 루트 파티션은 작고(70GB) 시스템 영역으로 이미 차 있다. 바꾸려면 MND_TMPDIR.
+export TMPDIR="${MND_TMPDIR:-$PWD/data/tmp}"
+mkdir -p "$TMPDIR"
 
 HOST="${HOST:-127.0.0.1}" PORT="${PORT:-8000}"
 PY=.venv/bin/python

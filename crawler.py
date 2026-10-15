@@ -19,6 +19,7 @@ from storage import (append_global, load_completed_urls_in_runs, resolve_job_pat
 from crawl_pages import (auto_scroll, click_card, collect_card_items, discover_list_items_after_scroll, ensure_list_page,
                          extract_metadata_from_detail, extract_title, goto_card_page, goto_next_page, list_categories,
                          pick_categories, scroll_down_for_list, select_category, _items_sig)
+import crawl_bbsgroup as bbsgroup
 from crawl_attachments import discover_attachment_candidates, _click_attachment, _save_response_attachment
 
 OFFICE_EXTS = {".hwp", ".hwpx", ".doc", ".docx", ".ppt", ".pptx", ".xls", ".xlsx"}
@@ -333,6 +334,99 @@ async def _crawl_by_category(
         await emit("INFO", f"분류 완료: {name}")
 
 
+async def _open_and_process(context: BrowserContext, item: dict, category: str, list_url: str, page_items: int,
+                            config: CrawlConfig, job_dir: Path, docs_root: Path, done_urls: set[str], counters: dict[str, Any],
+                            stop_event: asyncio.Event, emit: Emit, progress: Progress, policy: CrawlPolicy | None) -> None:
+    """상세 링크 하나를 새 탭으로 열어 처리한다. 제목 조건·완료 이력에 걸리면 열지 않는다."""
+    if config.title_keywords and not any(word in item["title"] for word in config.title_keywords):
+        return
+    if item["detail_url"] in done_urls and not config.overwrite:
+        counters["skipped"] += 1
+        await emit("INFO", f"완료 이력 건너뜀: {item['title']}")
+        return
+    detail = await context.new_page()
+    detail.set_default_timeout(config.timeout_ms)
+    title = item["title"]
+    try:
+        await progress({**counters, "current": title, "page_items": page_items})
+        await emit("INFO", f"상세 열기: {item['detail_url']}")
+        await detail.goto(item["detail_url"], wait_until="domcontentloaded", timeout=config.timeout_ms)
+        await detail.wait_for_timeout(400)
+        status = await process_detail(detail, context, item, category, list_url,
+                                      config, job_dir, docs_root, stop_event, emit, counters, policy)
+        done_urls.add(item["detail_url"])
+        _count_result(counters, status)
+    except Exception as e:
+        _count_result(counters, "FAILED")
+        await emit("ERROR", f"처리 실패: {title} - {e!r}")
+    finally:
+        await detail.close()
+        await progress({**counters, "current": title, "page_items": page_items})
+        if config.delay_sec > 0:
+            await asyncio.sleep(config.delay_sec)
+
+
+async def _crawl_bbsgroup(
+    list_page: Page,
+    context: BrowserContext,
+    config: CrawlConfig,
+    job_dir: Path,
+    docs_root: Path,
+    done_urls: set[str],
+    counters: dict[str, Any],
+    stop_event: asyncio.Event,
+    emit: Emit,
+    progress: Progress,
+    policy: CrawlPolicy | None = None,
+) -> None:
+    """bbsgroup 형식 게시판(업무분야별 자료 등): 고른 분류마다 쪽을 넘기며 글을 처리한다(crawl_bbsgroup.py)."""
+    found = await bbsgroup.categories(list_page)
+    chosen = bbsgroup.pick(found, config.category)
+    await emit("INFO", "분류 " + ", ".join(f"{c['name']}({c['count']})" for c in found) +
+               " · 수집 대상 " + (", ".join(c["name"] for c in chosen) or "없음"))
+    if not chosen:
+        await emit("WARN", f"'{config.category}'와 일치하는 분류가 없다.")
+        return
+    for cat in chosen:
+        if stop_event.is_set() or (config.max_items and counters["processed"] >= config.max_items):
+            break
+        try:
+            await _crawl_bbsgroup_category(list_page, context, cat, config, job_dir, docs_root, done_urls, counters,
+                                           stop_event, emit, progress, policy)
+        except Exception as e:   # 한 분류의 실패(쪽 넘김 등)가 다른 분류의 수집을 막지 않는다
+            await emit("ERROR", f"분류 처리 실패: {cat['name']} - {e!r}")
+            counters["category_failed"] = counters.get("category_failed", 0) + 1
+
+
+async def _crawl_bbsgroup_category(list_page: Page, context: BrowserContext, cat: dict, config: CrawlConfig, job_dir: Path,
+                                   docs_root: Path, done_urls: set[str], counters: dict[str, Any], stop_event: asyncio.Event,
+                                   emit: Emit, progress: Progress, policy: CrawlPolicy | None) -> None:
+    """한 분류: 선택하고 쪽을 넘기며 글을 처리한다."""
+    await bbsgroup.select(list_page, cat["seq"], config.timeout_ms)
+    await emit("INFO", f"분류 선택: {cat['name']} ({cat['count']}건)")
+    page_no, seen = 1, set()
+    while not stop_event.is_set():
+        counters["page"] = page_no
+        rows = [r for r in await bbsgroup.items(list_page, page_no) if r["detail_url"] not in seen]
+        await emit("INFO", f"{cat['name']} 목록 {page_no}쪽: 새 글 {len(rows)}건")
+        if not rows:
+            break
+        seen.update(r["detail_url"] for r in rows)
+        for item in rows:
+            if stop_event.is_set() or (config.max_items and counters["processed"] >= config.max_items):
+                break
+            await _open_and_process(context, item, cat["name"], list_page.url, len(rows), config, job_dir, docs_root,
+                                    done_urls, counters, stop_event, emit, progress, policy)
+        if stop_event.is_set() or (config.max_items and counters["processed"] >= config.max_items):
+            break
+        if config.max_pages and page_no >= config.max_pages:
+            break
+        if not await bbsgroup.next_page(list_page, page_no, config.timeout_ms):
+            await emit("INFO", f"{cat['name']}: 마지막 쪽")
+            break
+        page_no += 1
+
+
 async def _crawl_by_links(
     list_page: Page,
     context: BrowserContext,
@@ -377,39 +471,10 @@ async def _crawl_by_links(
         await progress({**counters, "current": f"목록 {page_no}페이지", "page_items": len(items)})
 
         for item in items:
-            if stop_event.is_set():
+            if stop_event.is_set() or (config.max_items and counters["processed"] >= config.max_items):
                 break
-            if config.max_items and counters["processed"] >= config.max_items:
-                break
-            if config.title_keywords and not any(word in item["title"] for word in config.title_keywords):
-                continue
-            if item["detail_url"] in done_urls and not config.overwrite:
-                counters["skipped"] += 1
-                await emit("INFO", f"완료 이력 건너뜀: {item['title']}")
-                continue
-
-            detail = await context.new_page()
-            detail.set_default_timeout(config.timeout_ms)
-            title = item["title"]
-            try:
-                await progress({**counters, "current": title, "page_items": len(items)})
-                await emit("INFO", f"상세 열기: {item['detail_url']}")
-                await detail.goto(item["detail_url"], wait_until="domcontentloaded", timeout=config.timeout_ms)
-                await detail.wait_for_timeout(400)
-                status = await process_detail(
-                    detail, context, item, "", list_page.url,
-                    config, job_dir, docs_root, stop_event, emit, counters, policy,
-                )
-                done_urls.add(item["detail_url"])
-                _count_result(counters, status)
-            except Exception as e:
-                _count_result(counters, "FAILED")
-                await emit("ERROR", f"처리 실패: {title} - {e!r}")
-            finally:
-                await detail.close()
-                await progress({**counters, "current": title, "page_items": len(items)})
-                if config.delay_sec > 0:
-                    await asyncio.sleep(config.delay_sec)
+            await _open_and_process(context, item, "", list_page.url, len(items), config, job_dir, docs_root,
+                                    done_urls, counters, stop_event, emit, progress, policy)
 
         if stop_event.is_set() or (config.max_items and counters["processed"] >= config.max_items):
             break
@@ -489,7 +554,10 @@ async def run_crawl(
 
         all_categories = await list_categories(list_page)
         args = (config, job_dir, docs_root, done_urls, counters, stop_event, emit, progress, policy)
-        if all_categories:
+        if await bbsgroup.is_bbsgroup(list_page):
+            await emit("INFO", "bbsgroup 형식 게시판(분류 · 쪽 넘김)으로 수집한다.")
+            await _crawl_bbsgroup(list_page, context, *args)
+        elif all_categories:
             categories = pick_categories(all_categories, config.category)
             await emit("INFO", f"분류 {len(all_categories)}개 발견, 수집 대상 {len(categories)}개: " + ", ".join(c["name"] for c in categories))
             if not categories:

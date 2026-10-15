@@ -38,6 +38,23 @@ def unique_path(path: Path) -> Path:
     raise RuntimeError("고유 파일명을 만들 수 없다.")
 
 
+# json.dumps(ensure_ascii=False) 는 U+0085·U+2028·U+2029 를 그대로 쓴다. JSON 으로는 맞지만 str.splitlines() 가
+# 이 문자에서 줄을 나눠 JSONL 한 줄이 쪼개진다(깨진 PDF 글자에서 실제로 나왔다). 쓸 때 이스케이프한다.
+_LINE_BREAKS = {"\x85": "\\u0085", "\u2028": "\\u2028", "\u2029": "\\u2029"}
+
+
+def jsonl_line(obj) -> str:
+    text = json.dumps(obj, ensure_ascii=False)
+    for raw, escaped in _LINE_BREAKS.items():
+        text = text.replace(raw, escaped)
+    return text + "\n"
+
+
+def jsonl_rows(text: str) -> list[str]:
+    """JSONL 의 줄. '\n' 으로만 나눈다(예전에 이스케이프 없이 쓴 파일도 읽는다)."""
+    return [line for line in text.split("\n") if line.strip()]
+
+
 def to_job_relative(path: Path, job_dir: Path) -> str:
     """documents.jsonl/metadata.json에 저장할 경로. job_dir 기준 상대경로로 적어 두면
     작업 폴더를 통째로 옮기거나(Windows → Linux, 호스트 ↔ 컨테이너 마운트 경로 변경) 경로가
@@ -141,7 +158,7 @@ def append_global(root: Path, doc: DocumentRecord) -> None:
             w.writeheader()
         w.writerow(row)
     with jsonl_path.open("a", encoding="utf-8") as f:
-        f.write(json.dumps(doc.to_dict(), ensure_ascii=False) + "\n")
+        f.write(jsonl_line(doc.to_dict()))
 
 
 def load_completed_urls(root: Path) -> set[str]:
@@ -149,7 +166,7 @@ def load_completed_urls(root: Path) -> set[str]:
     if not path.exists():
         return set()
     out = set()
-    for line in path.read_text(encoding="utf-8", errors="ignore").splitlines():
+    for line in jsonl_rows(path.read_text(encoding="utf-8", errors="ignore")):
         try:
             x = json.loads(line)
             if x.get("status") in {"OK", "PARTIAL"} and x.get("source_url"):

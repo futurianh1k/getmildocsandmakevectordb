@@ -164,7 +164,11 @@
 
 - **문서 수집**: 시작 URL, 카테고리, 연도 범위(**최근 5개년 적용**), 제한값을 정하고 **수집 시작**을 누릅니다.
   - 기관 레지스트리(`config/agencies.json`)에 켜진 기관의 https 주소만 받습니다.
-  - **국방부 robots.txt가 새 수집을 막고 있어**, 지금은 이미 받은 자료로 운영합니다([crawl-foundation-20261011.md](crawl-foundation-20261011.md)).
+  - **국방부 robots.txt가 사이트 대부분의 수집을 막습니다**([crawl-foundation-20261011.md](crawl-foundation-20261011.md)). 운영자가 결정하고 근거를 기록한 경로만 열려 있습니다. 2026-10-14 현재 열린 곳은 업무분야별 자료(`https://www.mnd.go.kr/mnd/74/subview.do`)뿐입니다([crawl-mnd74-20261014.md](crawl-mnd74-20261014.md)).
+  - 업무분야별 자료는 분류를 쉼표로 여러 개 줄 수 있습니다: `지침/제도,통계,연구,발간물`. 일반·서식·회의는 질의응답 근거로 맞지 않아 받지 않기로 했습니다.
+  - 새 경로를 열려면 `config/agencies.json`의 `robots_exceptions`에 경로·근거·결정한 사람·날짜를 적습니다. 근거 없이는 레지스트리가 받지 않습니다.
+  - **HWP·HWPX 첨부는 수집할 때 PDF로 바뀝니다**(pyhwp → Chromium 인쇄). 그렇게 못 바꾸면 본문 글만 옮겨 PDF로 인쇄합니다(표 모양은 남지 않습니다). 데이터셋 생성은 PDF만 받습니다.
+  - 예전에 받은 HWP는 `.venv/bin/python office_convert.py backfill data/runs-<폴더>`로 바꿉니다(이미 바꾼 것은 건너뜁니다). 수집이 돌고 있을 때는 실행하지 마세요(같은 기록 파일을 씁니다).
 - **OCR 실험**: 수집한 PDF와 쪽 범위, 해상도를 고르고 **OCR 실행**을 누릅니다. 원문과 OCR 전사가 나란히 보입니다.
 
 ## 7. 운영 상태와 경보 대응

@@ -8,10 +8,12 @@
       "parent": "",
       "branch": "공통",
       "org_type": "ministry",
-      "domains": ["mnd.go.kr"],
+      "domains": [
+        "mnd.go.kr"
+      ],
       "enabled": true,
       "verified_at": "2026-10-11",
-      "min_delay_sec": 1.2,
+      "min_delay_sec": 5.0,
       "robots": "enforce",
       "robots_basis": "",
       "sources": [
@@ -20,9 +22,28 @@
           "url": "https://www.mnd.go.kr/mnd/173/subview.do",
           "kind": "board",
           "notes": "2026-10-11 확인: robots.txt가 / 와 /mnd/index.do 외 전체를 금지한다. 이 경로와 첨부 PDF 경로(/staticfile/)도 금지 대상."
+        },
+        {
+          "name": "업무분야별 자료",
+          "url": "https://www.mnd.go.kr/mnd/74/subview.do",
+          "kind": "board",
+          "notes": "2026-10-14 운영자 결정으로 수집. 분류 중 지침/제도·통계·연구·발간물 4개만 받는다(일반·서식·회의는 받지 않는다)."
         }
       ],
-      "notes": "기존 수집분(data/runs*)의 출처."
+      "notes": "기존 수집분(data/runs*)의 출처.",
+      "robots_exceptions": [
+        {
+          "paths": [
+            "/mnd/74/subview.do",
+            "/bbsgroup/mnd/2/",
+            "/bbs/mnd/*/*/download.do"
+          ],
+          "subresources": true,
+          "decided_by": "futurianh1k (운영자)",
+          "decided_at": "2026-10-14",
+          "basis": "운영자 결정(2026-10-14): 국방부 robots.txt는 / 와 /mnd/index.do 외 전체를 금지하지만, 내부 업무용 국방 정책 질의응답의 근거 자료(원문 인용)를 확보하기 위해 '업무분야별 자료' 게시판의 지침/제도·통계·연구·발간물 4개 분류만 예외로 수집한다. 요청 간격 5초 이상, 정직한 User-Agent(MndPolicyArchiveBot), 실제 페이지로 파싱을 확인하며 수집한다. 국방부 담당 부서의 허가를 받은 것은 아니다."
+        }
+      ]
     }
   ]
 }

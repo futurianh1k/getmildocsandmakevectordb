@@ -14,6 +14,8 @@
 #
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+# 서비스·타이머의 임시 파일도 /home 에 둔다(루트 파티션을 쓰지 않는다).
+TMP="${MND_TMPDIR:-$ROOT/data/tmp}"
 UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
 SERVER="$ROOT/scripts/server.sh"
 PY="$ROOT/.venv/bin/python"
@@ -32,6 +34,7 @@ After=$after}
 [Service]
 Type=simple
 WorkingDirectory=$ROOT
+Environment=TMPDIR=$TMP
 ExecStart=$SERVER run $name
 Restart=on-failure
 RestartSec=5
@@ -52,6 +55,7 @@ Description=MND RAG 백업 ($1)
 [Service]
 Type=oneshot
 WorkingDirectory=$ROOT
+Environment=TMPDIR=$TMP
 ExecStart=$PY $ROOT/scripts/backup.py $1
 Nice=10
 IOSchedulingClass=idle
@@ -79,6 +83,7 @@ Description=MND RAG 운영 점검
 [Service]
 Type=oneshot
 WorkingDirectory=$ROOT
+Environment=TMPDIR=$TMP
 ExecStart=$PY $ROOT/monitoring.py check
 Nice=10
 TimeoutStartSec=120
@@ -100,7 +105,7 @@ EOF
 install() {
   command -v systemctl >/dev/null || die "systemctl 이 없다."
   systemctl --user show-environment >/dev/null 2>&1 || die "systemd 사용자 세션에 닿지 않는다. 로그인 셸에서 실행한다."
-  mkdir -p "$UNIT_DIR"
+  mkdir -p "$UNIT_DIR" "$TMP"
   local models names name
   read -r -a names <<<"$("$SERVER" services all)"
   models=$(printf 'mnd-rag-%s.service ' "${names[@]}" | sed 's/mnd-rag-web.service //')

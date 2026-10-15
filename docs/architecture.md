@@ -51,14 +51,20 @@ rag_answer.AnswerEngine._prepare
     ├─ 관련도 문턱: 리랭커 최고 점수 < 0.3 → 모델에 묻지 않음 (refusal=low_relevance)
     ├─ 깨진 근거 제외
     └─ fit_to_context: 지시문·질문·답변 상한·이미지를 먼저 확보하고 근거를 줄여 넣음 (context_trimmed)
+         최소 근거도 들어가지 않는 예산은 오류로 거부
     ↓
 모델 (로컬 Ollama / API), 실시간 출력
     ↓
-_finish: 근거 번호가 없으면 보류(refusal=uncited, withheld), 확인 필요 표시
+_finish: 실제 전송한 context_text 기준으로 검증, 근거 번호가 없으면 보류(refusal=uncited, withheld), 확인 필요 표시
          (uncited · unverified · weak_citations · speculative)
     ↓
 chat_history.record → data/chat-history.db (질문자 계정, 실행 조건, 보류한 원래 답)
 ```
+
+2026-10-15부터 스트리밍 초안은 첫 유효한 근거 번호 전까지 보류한다.
+`withheld`는 질의응답 API 응답에서 제외하고 관리자 대화 기록에서만 조회한다.
+전체 원문 `text`와 전송 범위 `context_text`를 함께 보존한다.
+변경·회귀 검증은 [리뷰 반영 기록](review-fixes-20261015.md)을 따른다.
 
 ## 기존 파이프라인 데이터 흐름 (초기 API 구성)
 

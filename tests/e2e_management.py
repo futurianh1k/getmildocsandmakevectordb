@@ -219,7 +219,8 @@ def main():
                           'checks': ['original PNG/PDF', 'OCR side-by-side', 'real Qdrant model versions', 'activation model guard',
                                      'rollback and old DB preservation', 'task/crawl notes persistence', 'restart restoration', 'mobile layout'],
                           'resources': timer.finish()}
-        write_json(PROJECT / 'dataset/performance/ui-management-20261010/e2e.json', report)
+        report_dir = Path(os.environ.get('E2E_REPORT_DIR', str(PROJECT / 'dataset/performance/ui-management-20261010')))
+        write_json(report_dir / 'e2e.json', report)
         print(json.dumps(report, ensure_ascii=False))
     inference.shutdown()
 

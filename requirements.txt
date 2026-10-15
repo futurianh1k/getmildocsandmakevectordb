@@ -13,6 +13,9 @@ pypdf==6.19.0
 # robots.txt 해석 (RFC 9309: 최장 일치, * 와 $ 지원)
 protego==0.7.0
 python-docx==1.1.2
+# HWP → HTML(→ Chromium 인쇄로 PDF), HWP 원문 추출(hwp5txt). office_convert.py. six 는 pyhwp 가 쓰지만 의존성에 빠져 있다
+pyhwp==0.1b15
+six==1.17.0
 
 # RAG 데이터셋/색인
 pymupdf==1.28.2

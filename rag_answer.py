@@ -254,7 +254,10 @@ def fit_to_context(labels: list[str], per_source: int, fixed_chars: int, context
         per = int((room - sum(len(label) + 3 for label in labels[:n])) / n)
         if per >= floor:
             return n, min(per, per_source)
-    return 1, max(100, int(room - len(labels[0]) - 3))
+    remaining = int(room - len(labels[0]) - 3)
+    if remaining < 100:
+        raise ValueError(f"선택한 모델 문맥({context_tokens:,}토큰)에 지시문·질문·답변 상한을 넣을 수 없습니다. 관리자 설정에서 답변 길이 상한을 줄이세요.")
+    return 1, min(per_source, remaining)
 
 
 def fit_context(texts: list[str], per_source: int) -> list[str]:
@@ -382,6 +385,8 @@ class AnswerEngine:
             sources = prepared["sources"] = sources[:keep]
             figs = [s for s in figs if s["n"] <= keep]
         texts = fit_context([s["text"] for s in sources], per_source)
+        for source, text in zip(sources, texts):
+            source["context_text"] = text  # 전체 원문은 보존하고 생성·검증에 사용한 실제 범위도 기록한다.
         context = "\n\n".join(f"{s['label']}\n{text}" for s, text in zip(sources, texts))
         user_text = f"[근거]\n{context}\n\n[질문]\n{question}"
         if figs:
@@ -411,6 +416,7 @@ class AnswerEngine:
         """모델이 쓴 글에서 인용 번호와 확인되지 않은 수치를 뽑아 응답을 만든다.
         truncated: 답변이 길이 상한(max_tokens)에 닿아 중간에 끊겼다."""
         sources = p["sources"]
+        validation_sources = [{**s, "text": s.get("context_text", s["text"])} for s in sources]
         if NOT_FOUND in text and len(re.sub(r"\[\d+\]", "", text).strip()) <= len(NOT_FOUND) + 5:
             text = NOT_FOUND  # "[2] 제공된 자료에서…"처럼 근거 번호가 붙어 나오는 경우 정리
         cited = sorted({int(x) for x in re.findall(r"\[(\d+)\]", text) if 1 <= int(x) <= len(sources)})
@@ -422,11 +428,11 @@ class AnswerEngine:
             "question": p["question"], "answer": text, "sources": sources, "cited": cited, "model": p["model"],
             "used_images": [s["n"] for s in p["figs"]],
             # 연도 등은 문서 제목·장절 경로에만 있는 경우가 있어 함께 대조한다
-            "unverified": unverified_numbers(text, [f"{s['title']} {s['section_path']} {s['text']}" for s in sources])
+            "unverified": unverified_numbers(text, [f"{s['title']} {s['section_path']} {s['text']}" for s in validation_sources])
             if text != NOT_FOUND else [],
-            "weak_citations": weak_citations(text, sources) if text != NOT_FOUND else [],
+            "weak_citations": weak_citations(text, validation_sources) if text != NOT_FOUND else [],
             "uncited": uncited_sentences(text, len(sources)) if text != NOT_FOUND else [],
-            "speculative": speculative_sentences(text, sources) if text != NOT_FOUND else [],
+            "speculative": speculative_sentences(text, validation_sources) if text != NOT_FOUND else [],
             "refusal": refusal, "withheld": withheld, "context_trimmed": p.get("context_trimmed", {}),
             "unreadable_sources": p["unreadable_sources"],
             "truncated": truncated, "max_tokens": p["max_tokens"],
@@ -458,14 +464,19 @@ class AnswerEngine:
             return
         from ai_transport import chat_stream
         visible, raw, outcome = ThinkFilter(), [], {}
+        pending, cited = "", False
         t1 = time.time()
         for piece in chat_stream(p["route"], p["messages"], p["max_tokens"], self.client.metrics, outcome=outcome):
             raw.append(piece)
             shown = visible.feed(piece)
             if shown:
-                yield {"event": "delta", "text": shown}
+                pending += shown
+                cited = cited or any(1 <= int(n) <= len(p["sources"]) for n in re.findall(r"\[(\d+)\]", pending))
+                if cited:
+                    yield {"event": "delta", "text": pending}
+                    pending = ""
         tail = visible.flush()
-        if tail:
+        if tail and cited:
             yield {"event": "delta", "text": tail}
         yield {"event": "done", **self._finish(p, _clean("".join(raw)), time.time() - t1, outcome.get("truncated", False))}
 

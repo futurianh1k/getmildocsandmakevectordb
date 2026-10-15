@@ -13,6 +13,30 @@
 | 운영 감시 | `mnd-rag-monitor.timer`가 5분마다 점검한다. 경보는 관리자 화면의 띠와 '운영 상태' 탭([monitoring.md](monitoring.md)) |
 | 디스크 | `/` 사용률 86%(남은 공간 10GB), `/home` 53%. 데이터와 백업은 모두 `/home`(같은 디스크) |
 
+## 루트(/) 파티션
+
+루트 파티션(70GB)은 사용률 86%(남은 공간 약 10GB)다. **이 시스템 때문에 늘고 있는 것은 아니다.**
+2026-10-14에 운영 점검이 3시간 동안 34번 잰 남은 공간은 처음부터 끝까지 9.9GB로 같았다.
+
+루트를 채운 것은 대부분 시스템 영역이다.
+
+| 위치 | 크기 | 내용 | 줄이는 방법(root 권한 필요) |
+|---|---|---|---|
+| `/usr` | 32GB | `/usr/lib64` 15GB, `/usr/local` 11GB(CUDA 12.4 4.9GB, gcc 1.1GB 등) | 쓰지 않는 CUDA·컴파일러 판 정리 |
+| Docker(`/var/lib/docker`) | 약 6GB | `mndrag:ubuntu-dev`·`ubuntu`·`rocky` 등 이미지 | `/etc/docker/daemon.json`의 `data-root`를 `/home` 아래로 옮기거나, 쓰지 않는 이미지 삭제 |
+| 시스템 저널 | 4.0GB | systemd 로그 | `journalctl --vacuum-size=500M`, `/etc/systemd/journald.conf`의 `SystemMaxUse` |
+| `/opt` | 3.0GB | NVIDIA 등 | |
+| `/var/cache`, `/var/log` | 1.5GB | 패키지 캐시, 로그 | `dnf clean all` |
+
+이 시스템의 코드·데이터·모델·Playwright 브라우저·캐시·백업은 모두 `/home`에 있다.
+루트에 쓰던 것은 임시 파일뿐이었다. 2026-10-14부터는 임시 파일도 `/home`의 `data/tmp`에 둔다.
+- `scripts/server.sh`, `scripts/run.sh`, `scripts/check.sh`가 `TMPDIR`을 정한다.
+- systemd 서비스·타이머에는 `Environment=TMPDIR=`가 들어간다.
+- 다른 곳을 쓰려면 `MND_TMPDIR`를 정한다.
+
+Playwright의 첨부 다운로드, Ollama, 테스트의 임시 파일이 여기에 생긴다.
+`data/tmp`는 git과 백업에서 빠진다.
+
 ## 서비스
 
 ```bash

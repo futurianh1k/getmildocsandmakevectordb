@@ -93,6 +93,18 @@ def test_streamed_answers_get_the_same_checks(monkeypatch):
     done = events[-1]
     assert done["event"] == "done" and done["answer"] == rag_answer.NOT_FOUND
     assert (done["refusal"], done["withheld"]) == ("uncited", "병력은 많다고 알려져 있다.")
+    assert not any(e["event"] == "delta" for e in events)
+
+
+def test_stream_buffers_until_a_valid_citation_and_handles_split_numbers(monkeypatch):
+    pieces = iter(["초안이다. [99]", " 병력은 20만여 명이다. [", "1", "]", " 이후 내용이다. [1]"])
+    monkeypatch.setattr(ai_transport, "chat_stream", lambda *a, **k: pieces)
+    events = engine().answer_stream("병력 규모는?", runtime=runtime())
+    assert next(events)["event"] == "sources"
+    first = next(events)
+    assert first == {"event": "delta", "text": "초안이다. [99] 병력은 20만여 명이다. [1]"}
+    assert next(events) == {"event": "delta", "text": " 이후 내용이다. [1]"}
+    assert next(events)["refusal"] == ""
 
 
 def test_refusals_and_withheld_answers_are_kept_for_review(tmp_path):
@@ -140,6 +152,27 @@ def test_nothing_is_trimmed_when_it_fits_or_the_context_is_unknown(monkeypatch):
     api["chat"] = {**api["chat"], "provider": "api"}                                       # API 모델은 문맥이 크고 크기를 모른다
     hits = [hit(n, text="가" * 3000) for n in range(1, 21)]
     assert engine(hits).answer("병력 규모는?", k=20, runtime=api, style="report")["context_trimmed"] == {}
+
+
+@pytest.mark.parametrize("style", ["brief", "report"])
+@pytest.mark.parametrize("max_tokens", [8192, 16000])
+def test_generation_is_rejected_when_the_output_budget_cannot_fit(monkeypatch, style, max_tokens):
+    calls = replying(monkeypatch, "20만여 명이다. [1]")
+    rt = runtime(max_tokens=max_tokens)
+    rt["chat"] = {**rt["chat"], "context": 8192}
+    with pytest.raises(ValueError, match="답변 길이 상한"):
+        engine().answer("병력 규모는?", runtime=rt, style=style)
+    assert not calls
+
+
+def test_validation_uses_only_the_text_actually_sent_to_the_model(monkeypatch):
+    seen = seen_prompt(monkeypatch, "병력은 999,999명이다. [1]")
+    full_text = "국방 정책과 병력 현황에 대한 설명이다. " * 100 + "병력은 999,999명이다."
+    result = engine([hit(1, full_text)]).answer("병력 규모는?", runtime=runtime(context_chars=200))
+    assert "999,999" not in seen[0]["user"]
+    assert result["unverified"] == ["999,999명"]
+    source = result["sources"][0]
+    assert source["text"] == full_text and source["context_text"] in seen[0]["user"]
 
 
 def test_the_budget_estimate_uses_the_measured_token_rate():

@@ -43,6 +43,17 @@ class Source:
 
 
 @dataclass(frozen=True)
+class RobotsException:
+    """경로 단위 robots.txt 예외. 운영자가 결정하고 근거를 기록한 경로만 연다(나머지는 robots.txt 를 따른다).
+    paths: 경로 앞부분(접두어) 목록. subresources: 그 화면을 그리는 스크립트·이미지 등 하위 리소스도 허용."""
+    paths: tuple[str, ...]
+    basis: str
+    decided_by: str
+    decided_at: str
+    subresources: bool = False
+
+
+@dataclass(frozen=True)
 class Agency:
     id: str
     name: str
@@ -57,6 +68,7 @@ class Agency:
     robots: str
     robots_basis: str
     notes: str
+    robots_exceptions: tuple[RobotsException, ...] = ()
 
 
 def host_in(host: str, domains: tuple[str, ...] | frozenset[str]) -> bool:
@@ -87,6 +99,25 @@ def _source(agency_id: str, domains: tuple[str, ...], raw: dict) -> Source:
     if urlsplit(source.url).scheme != "https" or not host_in(_url_host(source.url), domains):
         _fail(agency_id, f"출처 URL은 기관 도메인의 https 주소여야 합니다: {source.url}")
     return source
+
+
+def _robots_exception(agency_id: str, raw: dict) -> RobotsException:
+    paths = tuple(str(p) for p in raw.get("paths") or ())
+    rule = RobotsException(paths=paths, basis=str(raw.get("basis") or "").strip(), decided_by=str(raw.get("decided_by") or "").strip(),
+                           decided_at=str(raw.get("decided_at") or ""), subresources=raw.get("subresources") is True)
+    if not (rule.basis and rule.decided_by):
+        _fail(agency_id, "robots 예외에는 근거(basis)와 결정한 사람(decided_by)을 기록해야 합니다.")
+    try:
+        if date.fromisoformat(rule.decided_at) > date.today():
+            raise ValueError("future")
+    except ValueError:
+        _fail(agency_id, "robots 예외의 decided_at은 오늘 이전의 YYYY-MM-DD 입니다.")
+    # 사이트 전체를 여는 예외는 경로 예외가 아니다(그 경우는 robots: ignore 와 robots_basis 로 따로 결정한다).
+    # '*'는 경로 한 마디만 대신한다(게시판 번호처럼 글마다 다른 부분). 첫 마디는 구체적이어야 한다.
+    if not paths or any(not p.startswith("/") or p.strip("/*") == "" or p.split("/")[1] in ("", "*")
+                        or any("*" in part and part != "*" for part in p.split("/")) for p in paths):
+        _fail(agency_id, "robots 예외의 paths는 '/'로 시작하는 구체적인 경로여야 합니다('/' 전체, 첫 마디 '*', 'a*b' 같은 부분 와일드카드는 안 됩니다).")
+    return rule
 
 
 def _agency(raw: dict) -> Agency:
@@ -126,7 +157,8 @@ def _agency(raw: dict) -> Agency:
     return Agency(id=agency_id, name=name, parent=str(raw.get("parent") or ""), branch=raw["branch"], org_type=org_type,
                   domains=domains, sources=tuple(_source(agency_id, domains, s) for s in raw.get("sources") or ()),
                   enabled=bool(raw.get("enabled", False)), verified_at=verified_at, min_delay_sec=min_delay,
-                  robots=robots, robots_basis=robots_basis, notes=str(raw.get("notes") or ""))
+                  robots=robots, robots_basis=robots_basis, notes=str(raw.get("notes") or ""),
+                  robots_exceptions=tuple(_robots_exception(agency_id, r) for r in raw.get("robots_exceptions") or ()))
 
 
 def load_registry(path: Path | None = None) -> tuple[Agency, ...]:

@@ -4,10 +4,11 @@ from __future__ import annotations
 import asyncio
 import html
 import os
+import re
 import time
 from dataclasses import dataclass
 from typing import Awaitable, Callable, Mapping
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import unquote, urljoin, urlsplit
 
 import httpx
 from protego import Protego
@@ -21,6 +22,8 @@ MAX_REDIRECTS = 5
 FETCH_TIMEOUT_MS = 60_000
 BROWSER_INTERNAL_SCHEMES = frozenset({"about", "blob", "data", "chrome-error"})
 REDIRECT_STATUSES = frozenset({301, 302, 303, 307, 308})
+RENDER_ASSETS = {"script": {"js", "mjs"}, "stylesheet": {"css"}, "font": {"woff", "woff2", "ttf", "otf", "eot"},
+                 "image": {"png", "jpg", "jpeg", "gif", "webp", "svg", "ico", "bmp", "avif"}}
 
 Fetch = Callable[[str, str], Awaitable[tuple[int, str]]]
 
@@ -63,17 +66,35 @@ async def _fetch_robots(url: str, agent: str) -> tuple[int, str]:
     return 599, ""
 
 
+@dataclass(frozen=True)
+class PathException:
+    """기관 레지스트리의 경로 단위 robots.txt 예외(agency_registry.RobotsException)."""
+    prefixes: tuple[str, ...]
+    subresources: bool = False
+
+    def covers(self, path: str) -> bool:
+        """'/'로 끝나는 항목은 그 아래 전부, 아니면 정확히 그 경로만. '*'는 경로 한 마디(예: /bbs/mnd/*/*/download.do)."""
+        return any(re.fullmatch(_path_pattern(p), path) for p in self.prefixes)
+
+
+def _path_pattern(entry: str) -> str:
+    pattern = "/".join("[^/]+" if part == "*" else re.escape(part) for part in entry.split("/"))
+    return pattern + ".*" if entry.endswith("/") else pattern
+
+
 class CrawlPolicy:
     """allowed_hosts 가 None 이면 호스트 제한 없이 robots.txt 만 본다(시험용). 운영은 build_policy 를 쓴다."""
 
     def __init__(self, user_agent: str, min_delay: float = 1.0, host_delays: Mapping[str, float] | None = None,
                  robots_exempt_hosts: frozenset[str] = frozenset(), allowed_hosts: frozenset[str] | None = None,
+                 robots_path_exceptions: Mapping[str, tuple[PathException, ...]] | None = None,
                  fetch: Fetch = _fetch_robots, sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
                  clock: Callable[[], float] = time.monotonic):
         self.user_agent = user_agent
         self.min_delay = min_delay
         self.host_delays = dict(host_delays or {})
         self.robots_exempt_hosts = robots_exempt_hosts
+        self.robots_path_exceptions = dict(robots_path_exceptions or {})
         self.allowed_hosts = allowed_hosts
         self._fetch, self._sleep, self._clock = fetch, sleep, clock
         self._robots: dict[str, Protego | None] = {}   # origin -> 규칙. None 은 '확인 불가라 전부 금지'
@@ -93,24 +114,34 @@ class CrawlPolicy:
                 self._robots[origin] = Protego.parse("" if unavailable else text) if usable else None
             return self._robots[origin]
 
-    async def check(self, url: str, subresource: bool = False) -> Decision:
-        """subresource: 페이지가 불러오는 이미지·스크립트 등. 등록되지 않은 호스트의 것은 검사 없이 통과시킨다
-        (수집 대상이 아니며, 그 호스트의 robots.txt 를 받으러 가지도 않는다)."""
+    async def check(self, url: str, subresource: bool = False, *, resource_type: str = "", document_url: str = "") -> Decision:
+        """하위 리소스 예외는 허용 화면의 정적 자산에만 적용한다. Fetch/XHR·문서는 대상 경로의 robots 검사를 받는다."""
         try:
             parts = urlsplit(url)
             host, port = (parts.hostname or "").lower(), parts.port
+            parent = urlsplit(document_url)
         except ValueError:
             return Decision(False, f"주소를 해석할 수 없습니다: {url}")
+        asset = (subresource and unquote(parts.path).rsplit(".", 1)[-1].lower() in RENDER_ASSETS.get(resource_type, set())
+                 and parent.scheme in {"http", "https"})
         if parts.scheme in BROWSER_INTERNAL_SCHEMES:
             return Decision(True, "브라우저 내부 주소")
         if parts.scheme not in {"http", "https"} or not host:
             return Decision(False, f"http(s) 주소가 아닙니다: {url}")
         if self.allowed_hosts is not None and not host_in(host, self.allowed_hosts):
-            if subresource:
+            if asset and host_in(parent.hostname or "", self.allowed_hosts):
                 return Decision(True, "등록되지 않은 호스트의 하위 리소스")
             return Decision(False, f"{host} 는 기관 레지스트리에 켜진 호스트가 아닙니다.")
         if host_in(host, self.robots_exempt_hosts):
             return Decision(True, "기관 레지스트리에 기록된 robots.txt 예외")
+        for domain, rules in self.robots_path_exceptions.items():
+            if host_in(host, (domain,)):
+                for rule in rules:
+                    if rule.covers(parts.path or "/"):
+                        return Decision(True, "운영자가 기록한 경로 단위 robots.txt 예외")
+                    if (asset and rule.subresources and host_in((parent.hostname or "").lower(), (domain,))
+                            and rule.covers(parent.path or "/")):
+                        return Decision(True, "운영자가 기록한 예외 경로의 화면을 그리는 하위 리소스")
         rules = await self._rules(f"{parts.scheme}://{host}" + (f":{port}" if port else ""))
         if rules is None:
             return Decision(False, f"{host} 의 robots.txt 를 확인할 수 없어 수집하지 않습니다.")
@@ -151,6 +182,8 @@ def build_policy(delay_sec: float, registry: tuple[Agency, ...] | None = None) -
         user_agent=user_agent(), min_delay=delay_sec,
         host_delays={d: a.min_delay_sec for a in agencies for d in a.domains},
         robots_exempt_hosts=frozenset(d for a in agencies if a.robots == "ignore" for d in a.domains),
+        robots_path_exceptions={d: tuple(PathException(r.paths, r.subresources) for r in a.robots_exceptions)
+                                for a in agencies if a.robots_exceptions for d in a.domains},
         allowed_hosts=crawl_hosts(agencies))
 
 
@@ -182,15 +215,37 @@ def route_handler(policy: CrawlPolicy, on_blocked: Callable[[str], None]):
         except Exception:  # 페이지가 이미 닫힌 경우
             pass
 
+    async def subresource(route, request, document_url: str) -> None:
+        # continue_ 는 브라우저의 리다이렉트를 재검사하지 않는다. 자산의 목적지도 매 단계 확인한다.
+        url = request.url
+        for _ in range(MAX_REDIRECTS + 1):
+            response = await route.fetch(url=url, max_redirects=0, timeout=FETCH_TIMEOUT_MS)
+            location = response.headers.get("location")
+            if response.status not in REDIRECT_STATUSES or not location:
+                await route.fulfill(response=response)
+                return
+            target = urljoin(url, location)
+            onward = await policy.check(target, subresource=True, resource_type=request.resource_type, document_url=document_url)
+            if not onward.allowed:
+                await refuse(route, f"하위 리소스 리다이렉트 목적지 차단: {onward.reason} ({target})")
+                return
+            if request.method not in {"GET", "HEAD"}:
+                await refuse(route, f"하위 리소스의 본문을 동반한 리다이렉트는 지원하지 않습니다 ({target})")
+                return
+            url = target
+        await refuse(route, f"하위 리소스 리다이렉트가 {MAX_REDIRECTS}회를 넘었습니다 ({url})")
+
     async def handle(route, request) -> None:
         try:
             navigation = request.is_navigation_request()
-            decision = await policy.check(request.url, subresource=not navigation)
+            frame = request.frame
+            decision = await policy.check(request.url, subresource=not navigation, resource_type=request.resource_type,
+                                          document_url=frame.url if frame else "")
             if not decision.allowed:
                 await refuse(route, f"{decision.reason} ({request.url})")
                 return
             if not navigation:
-                await route.continue_()
+                await subresource(route, request, frame.url if frame else "")
                 return
             await policy.throttle(request.url)
             response = await route.fetch(max_redirects=0, timeout=FETCH_TIMEOUT_MS)

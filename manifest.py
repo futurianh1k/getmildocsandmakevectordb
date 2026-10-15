@@ -17,7 +17,7 @@ from datetime import datetime
 from pathlib import Path
 
 from agency_registry import Agency, agency_for_url, load_registry
-from storage import GENERIC_LABELS, resolve_job_path
+from storage import GENERIC_LABELS, jsonl_rows, resolve_job_path
 
 OUT_DIR = "manifest"
 CSV_FIELDS = ("file_id", "sha256", "document_title", "file_title", "issuing_agency", "publishing_agency", "category",
@@ -37,7 +37,7 @@ def _occurrences(data_dir: Path) -> tuple[list[dict], dict]:
     for path in sorted(p for p in data_dir.glob("*/*/documents.jsonl") if p.parent.parent.name != OUT_DIR):
         job_dir = path.parent
         stats["jobs"] += 1
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in jsonl_rows(path.read_text(encoding="utf-8", errors="replace")):
             if not line.strip():
                 continue
             try:

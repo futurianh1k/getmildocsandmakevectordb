@@ -149,6 +149,26 @@ def test_normal_user_can_only_use_question_answering(site):
         assert getattr(user, method)(path).status_code == 403, path      # 새로 생기는 API 도 기본은 관리자 전용
 
 
+@pytest.mark.parametrize("endpoint", ["/api/ask", "/api/ask/stream"])
+def test_withheld_drafts_are_only_available_in_admin_history(site, monkeypatch, endpoint):
+    import ai_transport
+    import ask_api
+    import rag_answer
+    from test_report_answer import engine, frames, runtime
+    user, admin = site("user1"), site("admin")
+    draft = "PRIVATE_UNCITED_DRAFT"
+    monkeypatch.setattr(ask_api, "_ask_runtime", lambda style: (engine(), runtime(k=6)))
+    monkeypatch.setattr(ai_transport, "chat", lambda *a, **k: {"choices": [{"message": {"content": draft}}]})
+    monkeypatch.setattr(ai_transport, "chat_stream", lambda *a, **k: iter([draft]))
+    response = user.post(endpoint, json={"question": "병력 규모는?"})
+    assert response.status_code == 200 and draft not in response.text
+    result = response.json() if endpoint == "/api/ask" else frames(response.text)[-1][1]
+    assert result["answer"] == rag_answer.NOT_FOUND and "withheld" not in result
+    turn_id = result["history_id"]
+    assert admin.get(f"/api/history/{turn_id}").json()["withheld"] == draft
+    assert "withheld" not in user.get(f"/api/my/history/{turn_id}").json()
+
+
 def test_admin_can_use_everything(site):
     admin = site("admin")
     for path in ("/api/jobs", "/api/history", "/api/eval/cases", "/api/users", "/api/rag/settings"):

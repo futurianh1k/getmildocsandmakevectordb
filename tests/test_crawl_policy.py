@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 
 import pytest
 
@@ -132,8 +133,9 @@ class FakeResponse:
 
 
 class FakeRequest:
-    def __init__(self, url, navigation=True, method="GET"):
+    def __init__(self, url, navigation=True, method="GET", resource_type="script", document_url="https://www.mnd.go.kr/mnd/74/subview.do"):
         self.url, self._navigation, self.method = url, navigation, method
+        self.resource_type, self.frame = resource_type, SimpleNamespace(url=document_url)
 
     def is_navigation_request(self):
         return self._navigation
@@ -160,10 +162,10 @@ class FakeRoute:
         self.action = ("fulfill", response if response is not None else kwargs)
 
 
-def drive(policy, url, navigation=True, response=None, fetch_error=None, method="GET"):
+def drive(policy, url, navigation=True, response=None, fetch_error=None, method="GET", **request_options):
     blocked = []
     route = FakeRoute(response, fetch_error)
-    run(cp.route_handler(policy, blocked.append)(route, FakeRequest(url, navigation, method)))
+    run(cp.route_handler(policy, blocked.append)(route, FakeRequest(url, navigation, method, **request_options)))
     return route, blocked
 
 
@@ -185,7 +187,7 @@ def test_route_handler_applies_robots_to_subresources_of_registered_hosts_withou
     assert route.action == ("abort", "blockedbyclient") and blocked
     # 등록되지 않은 호스트의 스크립트·글꼴은 통과시키되, 그 호스트의 robots.txt 를 받으러 가지 않는다
     route, blocked = drive(policy, "https://cdn.example/jquery.js", navigation=False)
-    assert route.action == ("continue",) and not blocked
+    assert route.action[0] == "fulfill" and not blocked
     assert [c[0] for c in calls] == ["https://www.mnd.go.kr/robots.txt"] and sleeps == []
 
 
@@ -306,3 +308,77 @@ def test_build_policy_uses_registry(tmp_path, monkeypatch):
     assert policy.robots_exempt_hosts == frozenset() and policy.allowed_hosts == frozenset({"mnd.go.kr"})
     monkeypatch.setenv("CRAWL_ALLOWED_HOSTS", "127.0.0.1")
     assert cp.build_policy(1.0, registry=()).allowed_hosts == frozenset({"127.0.0.1"})
+
+
+def test_a_recorded_path_exception_opens_only_those_paths():
+    exceptions = {"mnd.go.kr": (cp.PathException(("/mnd/74/subview.do", "/bbs/mnd/2/"), subresources=True),)}
+    policy, calls, _, _ = make(MND_ROBOTS, robots_path_exceptions=exceptions, allowed_hosts=frozenset({"mnd.go.kr"}))
+    assert run(policy.check("https://www.mnd.go.kr/mnd/74/subview.do?enc=abc")).allowed
+    assert run(policy.check("https://www.mnd.go.kr/bbs/mnd/2/123/artclView.do")).allowed
+    assert "운영자" in run(policy.check("https://www.mnd.go.kr/bbs/mnd/2/artclList.do")).reason
+    assert not run(policy.check("https://www.mnd.go.kr/mnd/173/subview.do")).allowed          # 다른 게시판은 그대로 금지
+    assert not run(policy.check("https://www.mnd.go.kr/bbs/mnd/20/artclList.do")).allowed     # 경로 앞부분만 같은 것은 아니다
+    assert run(policy.check("https://www.mnd.go.kr/_res/mnd/js/common.js", subresource=True, resource_type="script",
+                            document_url="https://www.mnd.go.kr/mnd/74/subview.do")).allowed
+    assert not run(policy.check("https://www.mnd.go.kr/_res/mnd/js/common.js")).allowed       # 직접 이동·다운로드는 아니다
+
+
+def test_a_wildcard_opens_one_path_segment_only():
+    exceptions = {"mnd.go.kr": (cp.PathException(("/bbs/mnd/*/*/download.do",)),)}
+    policy, _, _, _ = make(MND_ROBOTS, robots_path_exceptions=exceptions, allowed_hosts=frozenset({"mnd.go.kr"}))
+    assert run(policy.check("https://www.mnd.go.kr/bbs/mnd/29525/I_12881795/download.do")).allowed
+    assert not run(policy.check("https://www.mnd.go.kr/bbs/mnd/29525/I_12881795/artclView.do")).allowed
+    assert not run(policy.check("https://www.mnd.go.kr/bbs/mnd/29525/a/b/download.do")).allowed
+
+
+def test_build_policy_passes_path_exceptions_from_the_registry(tmp_path):
+    import json
+    import agency_registry as reg
+    path = tmp_path / "agencies.json"
+    path.write_text(json.dumps({"version": 1, "agencies": [{
+        "id": "mnd", "name": "국방부", "branch": "공통", "org_type": "ministry", "domains": ["mnd.go.kr"],
+        "enabled": True, "verified_at": "2026-10-11", "min_delay_sec": 5.0, "sources": [],
+        "robots_exceptions": [{"paths": ["/bbs/mnd/2/"], "basis": "운영자 결정", "decided_by": "admin", "decided_at": "2026-10-14"}]}]}),
+        encoding="utf-8")
+    policy = cp.build_policy(delay_sec=1.2, registry=reg.load_registry(path))
+    assert policy.robots_path_exceptions["mnd.go.kr"][0].prefixes == ("/bbs/mnd/2/",)
+    assert policy.delay_for("www.mnd.go.kr") == 5.0
+
+
+@pytest.mark.parametrize("kind", ["fetch", "xhr", "image", "script"])
+def test_path_exceptions_do_not_open_an_unapproved_board_as_a_subresource(kind):
+    exceptions = {"mnd.go.kr": (cp.PathException(("/mnd/74/subview.do",), subresources=True),)}
+    policy, _, _, _ = make(MND_ROBOTS, robots_path_exceptions=exceptions, allowed_hosts=frozenset({"mnd.go.kr"}))
+    route, blocked = drive(policy, "https://www.mnd.go.kr/mnd/173/subview.do", navigation=False,
+                           resource_type=kind, document_url="https://www.mnd.go.kr/mnd/74/subview.do")
+    assert route.action == ("abort", "blockedbyclient") and blocked
+
+
+@pytest.mark.parametrize("parent", ["", "https://evil.example/mnd/74/subview.do", "https://www.mnd.go.kr/mnd/173/subview.do"])
+def test_asset_exceptions_require_an_approved_initiating_document(parent):
+    exceptions = {"mnd.go.kr": (cp.PathException(("/mnd/74/subview.do",), subresources=True),)}
+    policy, _, _, _ = make(MND_ROBOTS, robots_path_exceptions=exceptions, allowed_hosts=frozenset({"mnd.go.kr"}))
+    assert not run(policy.check("https://www.mnd.go.kr/common.js", subresource=True, resource_type="script", document_url=parent)).allowed
+
+
+def test_route_passes_allowed_static_assets_but_not_cdn_fetch():
+    exceptions = {"mnd.go.kr": (cp.PathException(("/mnd/74/subview.do",), subresources=True),)}
+    policy, _, _, _ = make(MND_ROBOTS, robots_path_exceptions=exceptions, allowed_hosts=frozenset({"mnd.go.kr"}))
+    for url, kind in [("https://www.mnd.go.kr/common.js", "script"), ("https://www.mnd.go.kr/style.css", "stylesheet"),
+                       ("https://www.mnd.go.kr/logo.png", "image"), ("https://cdn.example/font.woff2", "font")]:
+        route, blocked = drive(policy, url, navigation=False, resource_type=kind)
+        assert route.action[0] == "fulfill" and not blocked
+    route, blocked = drive(policy, "https://cdn.example/data.js", navigation=False, resource_type="fetch")
+    assert route.action == ("abort", "blockedbyclient") and blocked
+
+
+def test_asset_redirects_cannot_fetch_unapproved_documents_or_loop():
+    exceptions = {"mnd.go.kr": (cp.PathException(("/mnd/74/subview.do",), subresources=True),)}
+    policy, _, _, _ = make(MND_ROBOTS, robots_path_exceptions=exceptions, allowed_hosts=frozenset({"mnd.go.kr"}))
+    route, blocked = drive(policy, "https://www.mnd.go.kr/common.js", navigation=False,
+                           response=FakeResponse(302, {"location": "/mnd/173/subview.do"}))
+    assert route.action == ("abort", "blockedbyclient") and "리다이렉트" in blocked[0]
+    assert route.fetch_kwargs["url"] == "https://www.mnd.go.kr/common.js"
+    route, blocked = drive(policy, "https://www.mnd.go.kr/common.js", navigation=False,
+                           response=FakeResponse(302, {"location": "/common.js"}))
+    assert route.action == ("abort", "blockedbyclient") and "넘었습니다" in blocked[0]

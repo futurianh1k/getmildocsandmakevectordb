@@ -134,3 +134,25 @@ def test_robots_exception_needs_recorded_basis(tmp_path):
 def test_special_operations_and_intelligence_are_out_of_scope(tmp_path, over):
     with pytest.raises(ValueError, match="범위"):
         reg.load_registry(write(tmp_path, entry(**over)))
+
+
+# ---- 경로 단위 robots.txt 예외: 운영자가 결정하고 근거를 기록한 게시판만 연다 ------------------------
+
+EXCEPTION = {"paths": ["/mnd/74/subview.do", "/bbs/mnd/2/", "/bbs/mnd/*/*/download.do"], "basis": "운영자 결정: 내부 질의응답 근거 자료", "decided_by": "admin",
+             "decided_at": "2026-10-14", "subresources": True}
+
+
+def test_a_path_exception_records_who_decided_why_and_what(tmp_path):
+    agency = reg.load_registry(write(tmp_path, entry(robots_exceptions=[EXCEPTION])))[0]
+    rule = agency.robots_exceptions[0]
+    assert (rule.paths, rule.decided_by, rule.decided_at, rule.subresources) == (("/mnd/74/subview.do", "/bbs/mnd/2/", "/bbs/mnd/*/*/download.do"), "admin", "2026-10-14", True)
+    assert agency.robots == "enforce"                                     # 나머지 경로는 그대로 robots.txt 를 따른다
+
+
+@pytest.mark.parametrize("bad", [
+    {"basis": ""}, {"decided_by": ""}, {"decided_at": "2099-01-01"}, {"decided_at": "어제"},
+    {"paths": []}, {"paths": ["/"]}, {"paths": ["mnd/74"]}, {"paths": ["/*"]}, {"paths": ["/*/mnd/"]}, {"paths": ["/bbs/mnd/2*/"]},
+])
+def test_a_path_exception_without_a_record_or_opening_the_whole_site_is_refused(tmp_path, bad):
+    with pytest.raises(ValueError):
+        reg.load_registry(write(tmp_path, entry(robots_exceptions=[{**EXCEPTION, **bad}])))

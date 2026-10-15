@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import re
 import shutil
 import subprocess
@@ -11,6 +10,8 @@ from typing import Iterable
 from xml.etree import ElementTree as ET
 
 from pypdf import PdfReader
+
+from storage import jsonl_line
 
 try:
     from docx import Document as DocxDocument
@@ -69,23 +70,26 @@ def extract_hwpx(path: Path) -> list[dict]:
 
 
 def extract_hwp(path: Path) -> list[dict]:
-    exe = shutil.which("hwp5txt")
-    if not exe:
-        return []
-    try:
-        p = subprocess.run([exe, str(path)], capture_output=True, text=True, timeout=60)
-        if p.returncode == 0 and p.stdout.strip():
-            return [{"page": 1, "text": normalize_text(p.stdout)}]
-    except Exception:
-        pass
-    return []
+    from office_convert import _tool, hwp5_text
+    exe = _tool("hwp5txt")   # pyhwp 는 가상환경(.venv/bin)에 깔린다
+    if exe:
+        try:
+            p = subprocess.run([exe, str(path)], capture_output=True, text=True, timeout=60)
+            if p.returncode == 0 and p.stdout.strip():
+                return [{"page": 1, "text": normalize_text(p.stdout)}]
+        except Exception:  # 시간 초과·실행 실패 모두 아래 대비책으로
+            pass
+    # pyhwp 가 없거나 XML 로 옮기다 실패하는 HWP(예: 예비군 실무편람)는 본문 레코드에서 글자를 직접 읽는다.
+    return [{**page, "text": normalize_text(page["text"])} for page in hwp5_text(path)]
 
 
 def convert_office_to_pdf(path: Path, out_dir: Path) -> Path | None:
     """LibreOffice가 있으면 HWP/HWPX/DOC(X)/PPT(X)/XLS(X)를 PDF로 변환한다."""
     soffice = shutil.which("soffice") or shutil.which("libreoffice")
     if not soffice:
-        return None
+        # LibreOffice 가 없으면 HWP·HWPX 는 Chromium 인쇄로 바꾼다(office_convert.py). 그 밖의 형식은 바꾸지 않는다.
+        from office_convert import to_pdf
+        return to_pdf(path, out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     try:
         p = subprocess.run(
@@ -211,4 +215,4 @@ def write_jsonl(path: Path, rows: Iterable[dict], append: bool = False) -> None:
     mode = "a" if append else "w"
     with path.open(mode, encoding="utf-8") as f:
         for row in rows:
-            f.write(json.dumps(row, ensure_ascii=False) + "\n")
+            f.write(jsonl_line(row))

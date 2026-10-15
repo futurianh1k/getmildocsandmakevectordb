@@ -146,7 +146,8 @@ async def ask(req: AskRequest, request: Request):
         await asyncio.to_thread(_remember, req, runtime, None, ANSWER_FAILED, who)
         raise HTTPException(502, ANSWER_FAILED)
     res = _decorate(res, runtime)
-    return {**res, "history_id": await asyncio.to_thread(_remember, req, runtime, res, "", who)}
+    history_id = await asyncio.to_thread(_remember, req, runtime, res, "", who)
+    return {k: v for k, v in {**res, "history_id": history_id}.items() if k != "withheld"}
 
 
 def _sse(event: str, data: dict) -> str:
@@ -173,6 +174,7 @@ async def ask_stream(req: AskRequest, request: Request):
                     body = _decorate(body, runtime)
                 if name == "done":
                     body = {**body, "history_id": _remember(req, runtime, body, "", who)}
+                    body.pop("withheld", None)  # 관리자 전용 기록에는 남기고 질의응답 응답에서는 제외한다.
                 yield _sse(name, body)
         except ValueError as e:
             _remember(req, runtime, None, str(e), who)

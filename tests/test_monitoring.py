@@ -164,6 +164,12 @@ def test_daily_trend_comes_from_the_history(site, isolated_chat_history):
 
 def test_monitoring_api_is_for_admins(stub, site, monkeypatch):  # noqa: F811
     import monitoring_api
+    class FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW.astimezone(tz) if tz else NOW.replace(tzinfo=None)
+    # fixture 의 백업은 NOW 기준이다. API 가 실제 오늘을 쓰면 시간이 흐른 뒤 정상 백업을 오래됐다고 판단한다.
+    monkeypatch.setattr(monitoring, "datetime", FixedDatetime)
     monkeypatch.setattr(monitoring_api, "ROOT", site)
     client = stub(StubEngine())
     assert client.post("/api/monitoring/check").status_code == 200

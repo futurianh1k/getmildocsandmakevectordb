@@ -9,6 +9,10 @@
 #
 set -euo pipefail
 cd "$(dirname "$0")/.."
+# 임시 파일도 /home 의 data/tmp 에 둔다. 정하지 않으면 도구들(Playwright 첨부 다운로드, Ollama, 테스트)이
+# 루트(/) 의 /tmp 를 쓰는데, 루트 파티션은 작고(70GB) 시스템 영역으로 이미 차 있다. 바꾸려면 MND_TMPDIR.
+export TMPDIR="${MND_TMPDIR:-$PWD/data/tmp}"
+mkdir -p "$TMPDIR"
 PY="${PYTHON:-.venv/bin/python}"
 [[ -x "$PY" ]] || PY=python
 

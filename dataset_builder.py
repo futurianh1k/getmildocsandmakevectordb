@@ -22,7 +22,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 
-from storage import resolve_job_path
+from storage import jsonl_line, jsonl_rows, resolve_job_path
 from text_quality import is_garbled
 from pdf_layout import CHAPTER_RE, SENT_END_RE, Figure, PdfAnalyzer
 from ocr_docs import HybridDoc, OcrDoc, clean_table_rows, ocr_key, _ocr_mode
@@ -58,7 +58,7 @@ def load_documents(runs_root: Path) -> list[dict]:
     docs: dict[str, dict] = {}
     for jsonl in sorted(runs_root.glob("*/documents.jsonl")):
         job_dir = jsonl.parent
-        for line in jsonl.read_text(encoding="utf-8", errors="ignore").splitlines():
+        for line in jsonl_rows(jsonl.read_text(encoding="utf-8", errors="ignore")):
             try:
                 d = json.loads(line)
             except Exception:
@@ -84,7 +84,7 @@ def load_documents(runs_root: Path) -> list[dict]:
 
 
 def select_files(doc: dict, include_en: bool) -> list[dict]:
-    """문서의 첨부 중 데이터셋에 넣을 PDF를 고른다."""
+    """문서의 첨부 중 데이터셋에 넣을 PDF를 고른다. HWP·HWPX 는 바꾼 PDF(office_convert)를 쓴다."""
     files = []
     for a in doc["attachments"]:
         path = Path(a.get("converted_pdf_path") or a["local_path"])
@@ -495,7 +495,7 @@ def build(runs_root: Path, out_dir: Path, title_filter: str = "", include_en: bo
 def _write_jsonl(path: Path, rows: Iterable[dict]) -> None:
     with path.open("w", encoding="utf-8") as f:
         for r in rows:
-            f.write(json.dumps(r, ensure_ascii=False) + "\n")
+            f.write(jsonl_line(r))
 
 
 def main() -> None:
