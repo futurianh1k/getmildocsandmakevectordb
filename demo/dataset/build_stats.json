@@ -1,0 +1,73 @@
+{
+  "documents": 6,
+  "files": [
+    {
+      "title": "[합성] 2022 국방백서",
+      "file": "synthetic_01_2022.pdf",
+      "lang": "ko",
+      "edition": "",
+      "pages": 2,
+      "body_size": 10.0,
+      "chunks": 12,
+      "ocr_pages": 0
+    },
+    {
+      "title": "[합성] 2024 국방백서",
+      "file": "synthetic_02_2024.pdf",
+      "lang": "ko",
+      "edition": "",
+      "pages": 2,
+      "body_size": 10.0,
+      "chunks": 12,
+      "ocr_pages": 0
+    },
+    {
+      "title": "[합성] 2026 국방백서",
+      "file": "synthetic_03_2026.pdf",
+      "lang": "ko",
+      "edition": "",
+      "pages": 2,
+      "body_size": 10.0,
+      "chunks": 12,
+      "ocr_pages": 0
+    },
+    {
+      "title": "[합성] 2025 장병 복지 안내서",
+      "file": "synthetic_04_2025.pdf",
+      "lang": "ko",
+      "edition": "",
+      "pages": 2,
+      "body_size": 10.0,
+      "chunks": 8,
+      "ocr_pages": 0
+    },
+    {
+      "title": "[합성] 2026 국방 AI 전환 추진계획",
+      "file": "synthetic_05_2026.pdf",
+      "lang": "ko",
+      "edition": "",
+      "pages": 2,
+      "body_size": 10.0,
+      "chunks": 7,
+      "ocr_pages": 0
+    },
+    {
+      "title": "[합성] 2023 예비전력 운영 지침",
+      "file": "synthetic_06_2023.pdf",
+      "lang": "ko",
+      "edition": "",
+      "pages": 1,
+      "body_size": 10.0,
+      "chunks": 6,
+      "ocr_pages": 0
+    }
+  ],
+  "dropped_duplicates": 0,
+  "dropped_garbled": 0,
+  "chunks": 57,
+  "text_chunks": 44,
+  "figure_chunks": 13,
+  "text_len_median": 80.0,
+  "text_len_max": 226,
+  "text_short_lt150": 41
+}

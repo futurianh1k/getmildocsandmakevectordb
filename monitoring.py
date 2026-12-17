@@ -266,6 +266,8 @@ def status(root: Path = ROOT, now: datetime | None = None) -> dict:
     """마지막 점검 결과. 점검이 없거나 멈췄으면 그것을 경보로 앞에 붙인다."""
     now = now or datetime.now(timezone.utc)
     saved = _read_json(_folder(root) / "status.json")
+    if not saved and os.getenv("MND_DEMO", "").lower() in {"1", "true", "yes", "on"}:
+        return {"checked_at": None, "snapshot": None, "alerts": []}   # Windows 데모 exe 에는 점검 타이머가 없다
     if not saved:
         return {"checked_at": None, "snapshot": None,
                 "alerts": [{"key": "monitor:never", "level": "warning", "since": _iso(now),

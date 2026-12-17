@@ -157,6 +157,35 @@ python -m playwright install chromium
 python app.py
 ```
 
+### Windows 오프라인 데모 실행 파일 (exe 1개)
+
+GPU·모델 서버·API 키·인터넷·Python 설치 없이 Windows PC에서 질의응답을 시연하는 실행 파일이다. 시연용 합성데이터(`demo/`)와 웹 서버, 검색 엔진이 `MND-RAG-Demo.exe` 하나에 들어 있다.
+
+| 항목 | 내용 |
+|---|---|
+| 실행 | `MND-RAG-Demo.exe`를 더블클릭한다. 콘솔 창이 뜨고 브라우저가 `http://127.0.0.1:8000/`을 연다(8000번이 쓰이고 있으면 다음 빈 번호). 끝낼 때는 콘솔 창을 닫는다. |
+| 대상 | Windows 10/11 64비트. 첫 실행은 파일을 풀기 때문에 10~30초 걸리고, 이후에는 수 초 안에 뜬다. |
+| 설치 위치 | `%LOCALAPPDATA%\MND-RAG-Demo\app`. 대화 기록과 설정은 그 아래 `data\`에 남는다. `--reset`은 처음 상태로 되돌린다. |
+| 옵션 | `--port 8080`, `--no-browser`, `--reset` |
+| 합성데이터 | `[합성]` 문서 6종(2022·2024·2026 국방백서, 2025 장병 복지 안내서, 2026 국방 AI 전환 추진계획, 2023 예비전력 운영 지침), 청크 57개(표 13개). 모든 수치는 지어낸 값이며 실제 정책·통계와 무관하다. |
+| 대체 모델 | 임베딩은 글자 n-gram 해시 벡터(512차원), 리랭커는 질문 내용어가 근거에 나오는 비율, 답변은 근거 문장·표 행을 발췌해 [n]을 붙이는 방식이다. 생성 모델이 아니므로 요약·추론 품질은 실제 구성보다 낮다. |
+| 그대로 동작하는 것 | Dense+BM25 하이브리드 검색, RRF, 최신판 우선·발간 연도 필터, 관련도 문턱에 의한 자료 밖 질문 거절, 근거 번호·수치 검증, 실시간 출력, 대화 기록·평가·관리자 설정 화면 |
+| 빠진 것 | 문서 수집(Chromium 드라이버 제외), OCR·VLM, GPU 모델 관리. 이 기능은 Linux 서버 구성으로 실행한다. |
+
+![Windows 데모 실행 화면](docs/images/windows-demo-exe.png)
+
+시연 질문 예: "병장 월 봉급은 얼마인가?"(연도별 수치와 표 행 인용), 발간 연도 2022 선택 후 같은 질문(구판 수치), "오늘 서울 날씨는?"(자료 밖 질문 거절).
+
+**직접 빌드하기** (Windows, Python 3.11, 저장소 루트에서):
+
+```powershell
+py -3.11 -m pip install -r requirements.txt pyinstaller==6.16.0
+py -3.11 scripts\make_synthetic_data.py
+py -3.11 -m PyInstaller --noconfirm packaging\windows\mnd_rag_demo.spec
+```
+
+결과는 `dist\MND-RAG-Demo.exe`(약 150MB, 대부분 Kiwi 형태소 사전)다. 소스에서 바로 데모를 띄우려면 `MND_DEMO=1`을 설정하고 `python app.py`를 실행한다. 관련 파일: `demo_mode.py`(오프라인 모드), `scripts/make_synthetic_data.py`(합성데이터 생성), `windows_launcher.py`(exe 진입점), `packaging/windows/mnd_rag_demo.spec`(빌드 설정).
+
 ### 설정 파일 `.env`
 
 `.env.example`을 `.env`로 복사해 필요한 값만 채운다. `.env`는 git에 올리지 않는다.
@@ -366,6 +395,7 @@ data/users.db, data/chat-history.db # 계정·감사 기록 / 대화 기록·평
 |---|---|
 | 2026-10-15 서버 (`./scripts/check.sh --e2e`) | 474 passed, 커버리지 65.09%, Chromium E2E 7종 통과 |
 | 2026-12-15 클라우드 재실행 | 473 passed·1 skipped(rsync 없음), 커버리지 64.57%, E2E 4종(설정·운영 감시·평가 후보·계정) 통과 |
+| 2026-12-17 오프라인 데모 추가 | 480 passed·1 skipped(데모 모드 7건 추가). Windows exe는 Wine 9.0(Windows 환경)에서 기동·상태·질의응답·거절·스트리밍을 확인했다. 실제 Windows PC 실행은 확인이 필요하다. |
 
 ### 한계와 다음 단계
 

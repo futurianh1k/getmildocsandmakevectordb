@@ -9,6 +9,14 @@
     '병사 봉급은 어떻게 변해왔나?',
     '청해부대는 어떤 임무를 수행했나?',
   ];
+  // 오프라인 데모 모드(합성데이터)에서 보여 줄 예시. 마지막 질문은 자료 밖 질문을 거절하는지 보여 준다.
+  const DEMO_EXAMPLES = [
+    '병장 월 봉급은 얼마인가?',
+    '상비병력 규모는 어떻게 변해왔나?',
+    '예비군 동원훈련 시간은?',
+    '국방 AI 전환 추진 일정은?',
+    '오늘 서울 날씨는?',
+  ];
 
   // 탭 전환
   document.querySelectorAll('.tab').forEach(btn => {
@@ -28,13 +36,17 @@
   }
 
   // 예시 질문
-  for (const q of EXAMPLES) {
-    const b = document.createElement('button');
-    b.className = 'chip';
-    b.textContent = q;
-    b.onclick = () => { $('question').value = q; ask(); };
-    $('examples').appendChild(b);
+  function showExamples(list) {
+    $('examples').replaceChildren();
+    for (const q of list) {
+      const b = document.createElement('button');
+      b.className = 'chip';
+      b.textContent = q;
+      b.onclick = () => { $('question').value = q; ask(); };
+      $('examples').appendChild(b);
+    }
   }
+  showExamples(EXAMPLES);
 
   async function loadStatus() {
     try {
@@ -46,6 +58,10 @@
         return;
       }
       $('ragStatus').textContent = `색인: ${s.documents.join(', ') || '-'} · 청크 ${s.chunks.toLocaleString()}개 (도표·표 ${s.figure_chunks.toLocaleString()}개)`;
+      if (s.demo) {
+        $('ragStatus').textContent = `오프라인 데모 모드 · 합성데이터(실제 정책과 무관) · ${$('ragStatus').textContent}`;
+        showExamples(DEMO_EXAMPLES);
+      }
       const currentYear = $('askYear').value;
       $('askYear').replaceChildren(new Option('전체 (최신판 우선)', ''));
       for (const y of s.years) {

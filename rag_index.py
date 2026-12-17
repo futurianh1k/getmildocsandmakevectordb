@@ -70,6 +70,9 @@ class FuriosaClient:
     async def embed(self, texts: list[str], batch: int = 16, concurrency: int = 4) -> list[list[float]]:
         if batch < 1 or concurrency < 1:
             raise ValueError("embedding batch/concurrency must be positive")
+        if self.embedding_provider == "offline":     # 오프라인 데모 모드(demo_mode.py)
+            import demo_mode
+            return await demo_mode.embed(texts)
         out: list[list[float] | None] = [None] * len(texts)
         sem = asyncio.Semaphore(concurrency)
         if self.embedding_provider == "ollama":
@@ -125,6 +128,9 @@ class FuriosaClient:
         """
         if not documents:
             return []
+        if route is not None and route.get("provider") == "offline":    # 오프라인 데모 모드
+            import demo_mode
+            return demo_mode.rerank(query, documents)
         base, model, headers = self.rerank_base, self.rerank_model, self.rerank_headers
         if route is not None:
             base, model = route["endpoint"].rstrip("/"), route["model"]
@@ -189,7 +195,8 @@ def _text_hash(text: str) -> str:
 
 def _embedding_identity(client: FuriosaClient, embed_field: str = "embed_text") -> dict:
     return {"model": client.embedding_model, "endpoint": public_endpoint(client.embed_base),
-            **({"provider": "ollama"} if getattr(client, "embedding_provider", "openai") == "ollama" else {}),
+            **({"provider": provider} if (provider := getattr(client, "embedding_provider", "openai")) in {"ollama", "offline"}
+               else {}),
             "embed_field": embed_field, "query_instruction_sha256": hashlib.sha256(QUERY_INSTRUCT.encode()).hexdigest()}
 
 

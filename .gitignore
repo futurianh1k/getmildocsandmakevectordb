@@ -28,3 +28,11 @@ Thumbs.db
 .DS_Store
 # 검색 평가 산출물 (rag_eval.py)
 eval/
+
+# 시연용 합성데이터(scripts/make_synthetic_data.py 가 만든다)는 저장소에 넣는다. Windows 데모 exe 가 이것을 묶는다.
+!demo/dataset/
+!demo/vectordb/
+demo/vectordb/qdrant/.lock
+# PyInstaller 산출물
+build/
+dist/

@@ -164,7 +164,13 @@ async def hardware_status():
 @router.get("/api/models")
 async def models_view(refresh: bool = False):
     import asyncio
-    return await asyncio.to_thread(control.view, refresh)
+    view = await asyncio.to_thread(control.view, refresh)
+    import demo_mode
+    if demo_mode.enabled():   # 오프라인 데모: 질문에 실제로 쓰는 CPU 대체 모델과 합성데이터 DB 를 보여 준다
+        demo_routes = {"chat": demo_mode.CHAT_ROUTE, "vision": demo_mode.CHAT_ROUTE, "embedding": demo_mode.EMBED_ROUTE}
+        view = {**view, "effective": {**view.get("effective", {}), **demo_routes}, "rerank": demo_mode.RERANK_ROUTE,
+                "database": demo_mode.database(), "demo": True}
+    return view
 
 
 @router.put("/api/models/settings")

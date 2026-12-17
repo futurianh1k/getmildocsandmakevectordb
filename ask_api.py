@@ -15,6 +15,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, Field
 
 import chat_history
+import demo_mode
 import rag_settings
 
 BASE_DIR = Path(__file__).resolve().parent
@@ -36,7 +37,7 @@ def _get_managed_engine(route, database):
     with _engine_lock:
         if key not in _managed_engines:
             client = FuriosaClient(metrics=metrics, embedding_endpoint=route["endpoint"], embedding_model=route["model"],
-                                   embedding_provider="ollama" if route["provider"] == "ollama" else "openai")
+                                   embedding_provider=route["provider"] if route["provider"] in {"ollama", "offline"} else "openai")
             client.embed_headers = {"Authorization": f"Bearer {route['api_key']}"} if route.get("api_key") else {}
             _managed_engines[key] = AnswerEngine(Path(key), client)
         return _managed_engines[key]
@@ -47,9 +48,12 @@ def warm() -> None:
     """서버 시작 때(app.lifespan) 부른다."""
     # 첫 질문이 느리지 않도록 색인을 미리 올린다(없으면 조용히 건너뜀)
     def warm():
-        from model_control import control
-        route = control.route("embedding")
-        database = control.database(route)
+        if demo_mode.enabled():
+            route, database = demo_mode.EMBED_ROUTE, demo_mode.database()
+        else:
+            from model_control import control
+            route = control.route("embedding")
+            database = control.database(route)
         if database["ready"]:
             _get_managed_engine(route, database)
     threading.Thread(target=lambda: _safe(warm), daemon=True).start()
@@ -82,6 +86,8 @@ class AskRequest(BaseModel):
 
 def _ask_runtime(style: str):
     """질문에 쓸 검색 엔진과 모델 경로. 준비되지 않은 것이 있으면 ValueError/HTTPException 으로 알린다."""
+    if demo_mode.enabled():
+        return _demo_runtime(style)
     from model_control import control
     settings = control.settings()
     routes = {role: control.route(role, settings, require_ready=role != "vision") for role in ("embedding", "chat", "vision")}
@@ -95,6 +101,17 @@ def _ask_runtime(style: str):
     # 기본값은 실측(근거 8개×700자가 약 2,900토큰)에 맞춰 보고서에 근거당 1,000자를 준다.
     runtime = {**routes, "rerank": reranker or False, "database": database.get("path", ""),
                **rag_settings.runtime_values(rag_settings.store.load(), style, local_answer)}
+    return _get_managed_engine(routes["embedding"], database), runtime
+
+
+def _demo_runtime(style: str):
+    """오프라인 데모 모드: 합성데이터 벡터DB와 CPU 대체 모델(demo_mode)을 쓴다."""
+    database = demo_mode.database()
+    if not database["ready"]:
+        raise HTTPException(409, "합성데이터 벡터DB가 없습니다. scripts/make_synthetic_data.py 로 만드세요.")
+    routes = {"embedding": demo_mode.EMBED_ROUTE, "chat": demo_mode.CHAT_ROUTE, "vision": demo_mode.CHAT_ROUTE}
+    runtime = {**routes, "rerank": demo_mode.RERANK_ROUTE, "database": database["path"],
+               **rag_settings.runtime_values(rag_settings.store.load(), style, False)}
     return _get_managed_engine(routes["embedding"], database), runtime
 
 
@@ -190,6 +207,8 @@ async def ask_stream(req: AskRequest, request: Request):
 
 def _answer_models() -> dict:
     """지금 답변에 쓰는 모델이 로컬인지와 그 문맥 크기. 모델 설정에 문제가 있으면 모르는 것으로 둔다."""
+    if demo_mode.enabled():
+        return {"local": False, "context_tokens": None, "chat_model": demo_mode.CHAT_ROUTE["model"]}
     from model_control import control
     settings = control.settings()
     routes = [_safe(lambda role=role: control.route(role, settings, require_ready=False)) for role in ("chat", "vision")]
@@ -230,6 +249,8 @@ async def figure_image(figure_id: str):
     if not FIGURE_ID_RE.match(figure_id):
         raise HTTPException(400, "잘못된 도표 ID")
     path = RAG_FIGURES_DIR / f"{figure_id}.png"
+    if not path.exists() and demo_mode.enabled():
+        path = demo_mode.DATASET_DIR / "figures" / f"{figure_id}.png"
     if not path.exists():
         from version_store import store
         path = next((Path(d["path"]) / "figures" / f"{figure_id}.png" for d in store.datasets()
@@ -243,8 +264,11 @@ async def figure_image(figure_id: str):
 async def rag_status(request: Request):
     from model_control import control
     try:
-        route = await asyncio.to_thread(control.route, "embedding", require_ready=False)
-        database = control.database(route)
+        if demo_mode.enabled():
+            database = await asyncio.to_thread(demo_mode.database)
+        else:
+            route = await asyncio.to_thread(control.route, "embedding", require_ready=False)
+            database = control.database(route)
     except ValueError:
         database = {"ready": False}
     from version_store import store
@@ -261,6 +285,7 @@ async def rag_status(request: Request):
         "years": years,
         "chunks": database.get("points", 0),
         "figure_chunks": stats.get("figure_chunks", 0),
+        "demo": demo_mode.enabled(),
     }
     # 색인 경로·데이터셋 내역은 운영 정보다. 질의응답만 쓰는 계정에는 주지 않는다.
     return {**status, "database": database} if _asker(request).get("role") == "admin" else status

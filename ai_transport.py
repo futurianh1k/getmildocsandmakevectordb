@@ -112,6 +112,10 @@ def chat_stream(route: dict, messages: list[dict], max_tokens: int, metrics, ope
                 outcome: dict | None = None) -> Iterator[str]:
     """답변 글을 생성되는 대로 조각으로 내보낸다. 끝나면 사용량을 기록한다.
     outcome 을 주면 끝난 뒤 truncated(길이 상한에 닿아 끊겼는지)를 채운다."""
+    if route.get("provider") == "offline":     # 오프라인 데모 모드(demo_mode.py)
+        import demo_mode
+        yield from demo_mode.chat_stream(route, messages, max_tokens, outcome)
+        return
     started, response, usage, finish = time.perf_counter(), None, None, None
     try:
         endpoint, body = _chat_request(route, messages, max_tokens, operation, stream=True)
@@ -151,6 +155,9 @@ def chat_stream(route: dict, messages: list[dict], max_tokens: int, metrics, ope
 
 
 def chat(route: dict, messages: list[dict], max_tokens: int, metrics, operation="chat") -> dict:
+    if route.get("provider") == "offline":     # 오프라인 데모 모드(demo_mode.py)
+        import demo_mode
+        return demo_mode.chat(route, messages, max_tokens)
     endpoint, body = _chat_request(route, messages, max_tokens, operation, stream=False)
     started, response = time.perf_counter(), None
     try:
